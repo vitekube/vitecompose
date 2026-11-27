@@ -168,8 +168,12 @@ vp install
 vp pack
 vp check
 vp test
-pnpm run e2e:smoke       # requires Docker running
-pnpm run e2e:environment # requires Docker running
+pnpm run e2e             # contract tests (requires Docker)
+pnpm run e2e:smoke       # quick-start example (requires Docker)
+pnpm run e2e:environment # staged environment example (requires Docker)
+pnpm run e2e:all         # full contract suite + all examples
+pnpm run e2e:tarball     # packed tarball install & run outside workspace
+pnpm run e2e:clean       # remove stacks created by this repo's tests
 ```
 
 ## License

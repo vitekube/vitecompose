@@ -533,6 +533,9 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
       restored = true;
       try {
         await execCompose(["start", service], { timeoutMs: actionTimeoutMs, ignoreSignal: true });
+        if (!(await inspect(service))) {
+          throw new Error(`Service "${service}" has no container to start`);
+        }
         if (waitMode === "healthy") {
           await waitForHealthy(service, { timeoutMs: restoreTimeoutMs, signal: undefined });
         } else if (waitMode === "running") {

@@ -1,0 +1,112 @@
+name: Publish npm package
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Version bump type
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - prerelease
+      skip_e2e:
+        description: Skip the stack tests. Checks and unit tests still run.
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+env:
+  VP_GIT_HOOKS: "0"
+
+jobs:
+  publish:
+    name: Bump version and publish
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Refresh main
+        run: |
+          git fetch origin main --tags
+          git checkout -B main origin/main
+          git pull --ff-only origin main
+
+      - name: Set up Vite+, Node.js and dependencies
+        uses: voidzero-dev/setup-vp@v1.22.0
+        with:
+          cache: true
+
+      # The examples type-check against dist, so the build comes first.
+      - name: Build package
+        run: vp pack
+
+      - name: Run checks
+        run: |
+          vp check
+          vp test
+
+      - name: Run contract tests and examples
+        if: ${{ !inputs.skip_e2e }}
+        run: |
+          pnpm run e2e:all
+          pnpm run e2e:tarball
+
+      - name: Configure git author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Bump package version
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          if [ "$RELEASE" = "prerelease" ]; then
+            npm version prerelease --preid rc --no-git-tag-version
+          else
+            npm version "$RELEASE" --no-git-tag-version
+          fi
+
+      - name: Read package version
+        id: package
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Commit version bump
+        run: |
+          git add package.json
+          git commit -m "chore: release vitecompose v${{ steps.package.outputs.version }}"
+          # Annotated, because `git push --follow-tags` skips lightweight tags.
+          git tag -a "v${{ steps.package.outputs.version }}" -m "vitecompose v${{ steps.package.outputs.version }}"
+
+      # Pushed first: a failed publish then only skips a version number, while a failed push after
+      # publishing would leave a release with no commit or tag, and the next run would collide with it.
+      - name: Push version bump and tag
+        run: git push origin main --follow-tags
+
+      - name: Publish to npm
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          # A prerelease goes under `next`, so `npm install vitecompose` doesn't pick it up.
+          if [ "$RELEASE" = "prerelease" ]; then
+            npm publish --access public --provenance --tag next
+          else
+            npm publish --access public --provenance
+          fi

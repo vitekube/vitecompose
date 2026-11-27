@@ -237,7 +237,6 @@ export const defineComposeGlobalSetup =
             { rootDir: vitestRoot }
           );
           await replaceClient.down({ volumes: true, removeOrphans: true, profiles: ["*"] });
-          await store.clearEnvironment();
           break;
         }
         if (Date.now() >= deadline) {
@@ -251,7 +250,6 @@ export const defineComposeGlobalSetup =
       await writeFile(overridePath, buildOwnershipOverrideYaml(declaredServices, lifecycle), { mode: 0o600 });
 
       await store.initialize(MARKER, lifecycle);
-      await store.clearFailed();
 
       const lockDeadline = Date.now() + lockWaitMs;
       while (true) {
@@ -266,6 +264,12 @@ export const defineComposeGlobalSetup =
         await delay(LOCK_POLL_MS);
       }
       lockHeld = true;
+      await store.clearFailed();
+      if (!reusing) {
+        // Containers were created fresh or deleted externally, so recorded stage fingerprints and unusable flags are stale.
+        await store.clearEnvironment();
+        await store.clearUnusable();
+      }
 
       heartbeat = setInterval(() => {
         store.renewLock(holder, Date.now() + LOCK_TTL_MS).catch((error: unknown) => {

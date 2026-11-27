@@ -28,6 +28,8 @@ describe("createStackStateStore", () => {
 
       await store.markUnusable("broken");
       expect((await store.read())?.unusable).toBe("broken");
+      await store.clearUnusable();
+      expect((await store.read())?.unusable).toBeUndefined();
 
       await store.releaseLock("h1");
       expect((await store.read())?.lock).toBeUndefined();

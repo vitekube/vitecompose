@@ -30,8 +30,12 @@
   },
   "scripts": {
     "prepare": "vp config --no-agent && vp pack",
+    "e2e": "vp test run --config e2e/vitest.config.ts",
     "e2e:smoke": "pnpm --dir examples/quick-start run e2e",
-    "e2e:environment": "pnpm --dir examples/environment run e2e"
+    "e2e:environment": "pnpm --dir examples/environment run e2e",
+    "e2e:all": "sh scripts/e2e-all.sh",
+    "e2e:clean": "sh scripts/e2e-clean.sh",
+    "e2e:tarball": "sh scripts/e2e-tarball.sh"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

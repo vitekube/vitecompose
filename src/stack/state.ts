@@ -26,6 +26,7 @@ export type StackStateStore = {
   renewLock: (holder: string, expiresAt: number) => Promise<void>;
   releaseLock: (holder: string) => Promise<void>;
   markUnusable: (reason: string) => Promise<void>;
+  clearUnusable: () => Promise<void>;
   markFailed: () => Promise<void>;
   clearFailed: () => Promise<void>;
   readEnvironment: () => Promise<StackEnvironmentState>;
@@ -109,6 +110,12 @@ export const createStackStateStore = (stateDir: string): StackStateStore => {
     },
     markUnusable: async (reason) => {
       await update((current) => ({ ...current, unusable: current.unusable ?? reason }));
+    },
+    clearUnusable: async () => {
+      await update((current) => {
+        const { unusable: _removed, ...rest } = current;
+        return rest;
+      });
     },
     markFailed: async () => {
       await update((current) => ({ ...current, hadFailure: true }));

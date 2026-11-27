@@ -158,21 +158,29 @@ export const prepareEnvironment = async (
     }
   }
 
+  const existingContainers = await compose.ps({ all: true });
+  const existingServices = new Set(existingContainers.map((container) => container.service));
+  const runningServices = new Set(
+    existingContainers.filter((container) => container.state === "running").map((container) => container.service)
+  );
+
+  // If a stage's container was removed outside vitecompose, treat the stage as unrecorded so it and its dependents rerun.
+  const recordedStages = { ...recorded.stages };
+  for (const stage of spec.stages) {
+    if ((stage.services ?? []).some((service) => !existingServices.has(service))) {
+      delete recordedStages[stage.name];
+    }
+  }
+
   const fingerprints = Object.fromEntries(
     spec.stages.map((stage) => [stage.name, stageFingerprint(stage, rootDir, userComposeFiles, imageIds)])
   );
-  const decisions = planStages(spec.stages, fingerprints, recorded.stages, { force });
+  const decisions = planStages(spec.stages, fingerprints, recordedStages, { force });
 
   // Cleared before anything runs. Otherwise a stage failing after its dependency changed would look current next time.
   for (const decision of decisions) {
     if (decision.run) await store.recordStage(decision.name, undefined);
   }
-
-  // Track which services are already running so a skipped stage still ensures stopped containers are started.
-  const existingContainers = await compose.ps({ all: true });
-  const runningServices = new Set(
-    existingContainers.filter((container) => container.state === "running").map((container) => container.service)
-  );
 
   const context: StageContext = { compose, target, rootDir };
   for (const [index, stage] of spec.stages.entries()) {
