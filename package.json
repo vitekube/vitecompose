@@ -1,6 +1,6 @@
 {
   "name": "vitecompose",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Vitest on real Docker Compose stacks. Write integration tests that feel like unit tests.",
   "keywords": [
     "docker",
