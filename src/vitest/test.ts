@@ -15,18 +15,28 @@ expect.extend({
   toHaveExitedWith,
 });
 
-/** Reports a forgotten setup clearly, instead of a TypeError from the Compose client. */
+/** Reports a forgotten (or never loaded) setup clearly, instead of a TypeError from deeper inside. */
+const missingSetupError = () =>
+  new Error(
+    "No Compose stack: add a file that exports defineComposeGlobalSetup() to `globalSetup` in your Vitest config. " +
+      "If it is already there, check that Vitest loaded that config: run it from the config's directory or pass `--config`."
+  );
+
 const stackTarget = (): ComposeTarget => {
   const target = inject("vitecomposeTarget") as ComposeTarget | undefined;
   if (!target) {
-    throw new Error(
-      "No Compose stack: add a file that exports defineComposeGlobalSetup() to `globalSetup` in your Vitest config."
-    );
+    throw missingSetupError();
   }
   return target;
 };
 
-const stateStore = () => createStackStateStore(inject("vitecomposeStateDir"));
+const stateStore = () => {
+  const stateDir = inject("vitecomposeStateDir") as string | undefined;
+  if (!stateDir) {
+    throw missingSetupError();
+  }
+  return createStackStateStore(stateDir);
+};
 
 export const test = base
   // Stops a run whose shared state could not be restored, instead of letting later tests fail misleadingly.
@@ -62,14 +72,19 @@ export const test = base
   // For a fixture that changed shared stack state and could not put it back. Later tests then stop with this reason.
   .extend("markStackUnusable", () => (reason: string) => stateStore().markUnusable(reason));
 
-test.afterEach(async ({ task, evidence }) => {
-  if (task.result?.state === "fail") {
-    await stateStore()
-      .markFailed()
-      .catch(() => {});
-    const output = await evidence.capture();
-    if (output) {
-      console.error(output);
+// Without globalSetup there is no state or stack to report on. Registering the hook anyway would initialize
+// `evidence` (and so `fileCompose`) a second time per failed test, repeating the setup error.
+// Provided values are fixed for the whole run, so checking them once at import is enough.
+if (inject("vitecomposeStateDir") && inject("vitecomposeTarget")) {
+  test.afterEach(async ({ task, evidence }) => {
+    if (task.result?.state === "fail") {
+      await stateStore()
+        .markFailed()
+        .catch(() => {});
+      const output = await evidence.capture();
+      if (output) {
+        console.error(output);
+      }
     }
-  }
-});
+  });
+}
