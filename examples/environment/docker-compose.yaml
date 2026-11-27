@@ -1,0 +1,15 @@
+services:
+  app:
+    image: vitecompose-example-app:local
+    ports:
+      - "0:8080"
+    volumes:
+      - app-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  app-data:
