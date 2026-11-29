@@ -12,6 +12,14 @@ for name in \
   vitecompose-e2e-rebuild \
   vitecompose-e2e-evidence \
   vitecompose-e2e-filter \
+  vitecompose-e2e-pool-w1 \
+  vitecompose-e2e-pool-w2 \
+  vitecompose-e2e-pool-unusable-w1 \
+  vitecompose-e2e-pool-unusable-w2 \
+  vitecompose-e2e-pool-keep-w1 \
+  vitecompose-e2e-pool-keep-w2 \
+  vitecompose-e2e-pool-signal-w1 \
+  vitecompose-e2e-pool-signal-w2 \
   vitecompose-quick-start \
   vitecompose-environment \
   vitecompose-tarball; do

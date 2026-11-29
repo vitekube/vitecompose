@@ -90,7 +90,7 @@ export default defineConfig({
   test: {
     globalSetup: ["./compose.setup.ts"], // starts the stack before any test
     reporters: [new ComposeReporter()], // optional: readable durations, fails a `-t` that matches nothing
-    fileParallelism: false, // test files share one stack, so run them one at a time
+    fileParallelism: false, // test files share one stack, so run them one at a time (or see "Parallel files" below)
     testTimeout: 120_000, // containers are slower than functions
     teardownTimeout: 60_000,
   },
@@ -282,6 +282,41 @@ export default defineComposeGlobalSetup({
 
 A stage reruns only when its images, Compose files, `inputs`, or an upstream stage changed. Edit a migration and only `migrations` and `api` rerun; edit a test and nothing does. See [`examples/environment`](examples/environment).
 
+## Parallel files: a pool of stacks
+
+By default every test file shares one stack, so files must run one at a time. Set `stack.pool` to give each Vitest worker a stack of its own, and let files run in parallel:
+
+```ts
+// compose.setup.ts
+export default defineComposeGlobalSetup({
+  stack: { name: "my-app-tests", composeFile: "./docker-compose.yaml", reuse: true, pool: 4 },
+  setup: async ({ compose, pool, provide }) => {
+    // Runs once per stack. `pool.member` is 1..4.
+    provide("apiUrl", await compose.url("api", 8080));
+  },
+});
+```
+
+```ts
+// vitest.config.ts: drop `fileParallelism: false`, and match the workers to the pool
+export default defineConfig({ test: { globalSetup: ["./compose.setup.ts"], maxWorkers: 4 } });
+```
+
+```ts
+// a test
+import { injectStack, test } from "vitecompose";
+
+test("talks to its own API", async ({ compose }) => {
+  const url = injectStack("apiUrl"); // this worker's stack, not another's
+});
+```
+
+- **Names.** The stacks are `my-app-tests-w1` to `-w4`. Each has its own lock, state, stage fingerprints and unusable flag, and is reused, replaced or refused on its own, exactly like a single stack. `pool: 1` (the default) is the single stack named `my-app-tests`, unchanged.
+- **Which worker gets which stack.** Vitest numbers running workers 1..`maxWorkers` (`VITEST_POOL_ID`), and no two running workers share a number, so worker _n_ always uses stack `-wn` and two files running at once never share a stack. Setup fails early if `maxWorkers` is larger than the pool, with ``Set `maxWorkers: N` in the Vitest config``. Vitest's default is based on CPU cores, so set `maxWorkers` whenever you set `pool`. If Vitest runs fewer workers (for example with `--no-file-parallelism`), only that many stacks are started.
+- **Provided values.** `setup` runs once per stack, so read the values it provides with `injectStack(key)`. Vitest's own `inject` cannot tell stacks apart. With a single stack, `injectStack` is the same as `inject`.
+- **Failures.** Evidence printed for a failed test starts with `--- stack <name>`. `VITECOMPOSE_KEEP_ON_FAILURE=1` keeps only the stacks where a test failed and removes the rest. On Ctrl-C, every fresh stack is removed in the background.
+- **Cost.** Every member is a full copy of the stack: N times the containers, memory and startup work (images are built once and shared). Start small (2–4) on laptops. On CI, size it to the runner's memory, or set it per environment with `VITECOMPOSE_POOL=2`, which overrides `stack.pool`. Shrinking the pool leaves the higher-numbered reused stacks behind; remove them with `docker compose -p my-app-tests-w4 down -v`.
+
 ## Commands
 
 | Command                                        | What it does                                                |
@@ -291,6 +326,7 @@ A stage reruns only when its images, Compose files, `inputs`, or an upstream sta
 | `VITECOMPOSE_REBUILD=1 npx vitest run`         | Force rebuild of all images and stages                      |
 | `VITECOMPOSE_PROJECT=wt-1 npx vitest run`      | Run against an isolated Compose project (e.g. per worktree) |
 | `VITECOMPOSE_KEEP_ON_FAILURE=1 npx vitest run` | Keep a fresh stack running after a failure for inspection   |
+| `VITECOMPOSE_POOL=2 npx vitest run`            | Override `stack.pool`, the number of parallel stacks        |
 
 To remove a reused stack: `docker compose -p my-app-tests down -v`.
 

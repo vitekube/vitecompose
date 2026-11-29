@@ -52,7 +52,7 @@ export type EnvironmentSpec = {
   stages: readonly StageSpec[];
 };
 
-const log = (message: string): void => console.log(`[vitecompose] ${message}`);
+const defaultLog = (message: string): void => console.log(`[vitecompose] ${message}`);
 const elapsed = (startedAt: number): string => formatDuration(Date.now() - startedAt);
 
 const BUILD_TIMEOUT_MS = 900_000;
@@ -62,7 +62,7 @@ const WAIT_TIMEOUT_MS = 180_000;
 const imageRef = ({ name, tag = "local" }: ImageSpec): string => `${name}:${tag}`;
 
 /** Always asks Docker, because its layer cache is the only exact answer to whether an image changed. */
-const buildImage = async (image: ImageSpec, rootDir: string): Promise<string> => {
+const buildImage = async (image: ImageSpec, rootDir: string, log: (message: string) => void): Promise<string> => {
   const startedAt = Date.now();
   const ref = imageRef(image);
   const args = ["build", "--file", resolve(rootDir, image.dockerfile), "--tag", ref];
@@ -127,6 +127,26 @@ const stageFingerprint = (
   ]);
 };
 
+const resolveRootDir = (spec: EnvironmentSpec, vitestRoot: string): string => resolve(vitestRoot, spec.rootDir ?? ".");
+
+/** Builds every declared image once and returns its content hash. A pool shares these across its stacks. */
+export const buildEnvironmentImages = async (
+  spec: EnvironmentSpec,
+  vitestRoot: string,
+  log: (message: string) => void = defaultLog
+): Promise<Record<string, string>> => {
+  const rootDir = resolveRootDir(spec, vitestRoot);
+  const images = spec.images ?? [];
+  validateStages(
+    spec.stages,
+    images.map((image) => image.name)
+  );
+  const built = await Promise.all(
+    images.map(async (image) => [image.name, await buildImage(image, rootDir, log)] as const)
+  );
+  return Object.fromEntries(built);
+};
+
 /** Brings the Compose stack to the declared state, doing only the work that the declaration's inputs call for. */
 export const prepareEnvironment = async (
   spec: EnvironmentSpec,
@@ -136,10 +156,14 @@ export const prepareEnvironment = async (
     target: ComposeTarget;
     userComposeFiles: readonly string[];
     store: StackStateStore;
+    /** Image hashes from `buildEnvironmentImages`. Built here when omitted. */
+    imageIds?: Readonly<Record<string, string>>;
+    log?: (message: string) => void;
   }
 ): Promise<void> => {
   const { compose, target, userComposeFiles, store } = input;
-  const rootDir = resolve(input.vitestRoot, spec.rootDir ?? ".");
+  const log = input.log ?? defaultLog;
+  const rootDir = resolveRootDir(spec, input.vitestRoot);
   const images = spec.images ?? [];
   validateStages(
     spec.stages,
@@ -148,8 +172,8 @@ export const prepareEnvironment = async (
   const force = process.env.VITECOMPOSE_REBUILD === "1";
 
   const startedAt = Date.now();
-  const built = await Promise.all(images.map(async (image) => [image, await buildImage(image, rootDir)] as const));
-  const imageIds = Object.fromEntries(built.map(([image, id]) => [image.name, id]));
+  const imageIds = input.imageIds ?? (await buildEnvironmentImages(spec, input.vitestRoot, log));
+  const built = images.map((image) => [image, imageIds[image.name]!] as const);
 
   const recorded = await store.readEnvironment();
   for (const [image, id] of built) {
