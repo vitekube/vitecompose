@@ -1,4 +1,12 @@
-import { run, runChecked, type RunResult } from "./process.ts";
+import {
+  createDockerEngineClient,
+  invalidateStackContainerCache,
+  isSocketUnavailableError,
+  resolveDockerSocketPath,
+  type DockerContainerInspectRecord,
+  type DockerContainerSummaryRecord,
+} from "./docker-engine.ts";
+import { CommandCanceledError, CommandTimeoutError, run, runChecked, type RunResult } from "./process.ts";
 import { waitFor, type WaitOptions } from "./wait.ts";
 
 export type ComposeTarget = {
@@ -255,6 +263,94 @@ export const parseComposePsJson = (stdout: string): ComposeContainer[] => {
     .filter((entry): entry is ComposeContainer => entry !== null);
 };
 
+const normalizeHostAddress = (rawHost: string): string => {
+  const cleaned = rawHost.replace(/^\[|\]$/g, "");
+  return cleaned === "" || cleaned === "0.0.0.0" || cleaned === "::" || cleaned === "*" ? "127.0.0.1" : cleaned;
+};
+
+const parseHealthFromStatus = (status: string): ContainerHealthName => {
+  if (status.includes("(healthy)")) return "healthy";
+  if (status.includes("(unhealthy)")) return "unhealthy";
+  if (status.includes("(health: starting)")) return "starting";
+  return "";
+};
+
+const parseExitCodeFromStatus = (status: string): number => {
+  const match = /^Exited \((-?\d+)\)/i.exec(status);
+  if (!match) return 0;
+  const parsed = Number.parseInt(match[1]!, 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const mapDockerSummaryToContainer = (record: DockerContainerSummaryRecord): ComposeContainer => {
+  const status = asString(record.Status);
+  const state = normalizeState(record.State);
+  return {
+    id: record.Id,
+    name: (record.Names?.[0] ?? "").replace(/^\//, ""),
+    service: record.Labels?.["com.docker.compose.service"] ?? "",
+    state,
+    status,
+    health: parseHealthFromStatus(status),
+    exitCode: state === "exited" ? parseExitCodeFromStatus(status) : 0,
+    publishers: (record.Ports ?? []).map((entry) => ({
+      url: asString(entry.IP),
+      targetPort: asNumber(entry.PrivatePort),
+      publishedPort: asNumber(entry.PublicPort),
+      protocol: asString(entry.Type) || "tcp",
+    })),
+  };
+};
+
+const formatInspectStatus = (state: ContainerStateName, health: ContainerHealthName, exitCode: number): string => {
+  if (state === "exited") return `Exited (${exitCode})`;
+  if (state === "paused") return "Up (Paused)";
+  if (state === "running") {
+    return health && health !== "none" ? `Up (${health})` : "Up";
+  }
+  return state;
+};
+
+const mapDockerInspectToContainer = (
+  record: DockerContainerInspectRecord,
+  fallbackService: string
+): ComposeContainer => {
+  const state = normalizeState(record.State?.Status);
+  const health = normalizeHealth(record.State?.Health?.Status);
+  const exitCode = asNumber(record.State?.ExitCode);
+  const publishers: ComposePublisher[] = [];
+
+  for (const [portSpec, bindings] of Object.entries(record.NetworkSettings?.Ports ?? {})) {
+    const [rawPort, rawProto] = portSpec.split("/");
+    const targetPort = Number.parseInt(rawPort ?? "", 10);
+    if (!Number.isInteger(targetPort) || targetPort <= 0) continue;
+    const protocol = rawProto || "tcp";
+    if (Array.isArray(bindings) && bindings.length > 0) {
+      for (const binding of bindings) {
+        publishers.push({
+          url: asString(binding.HostIp),
+          targetPort,
+          publishedPort: Number.parseInt(asString(binding.HostPort), 10) || 0,
+          protocol,
+        });
+      }
+    } else {
+      publishers.push({ url: "", targetPort, publishedPort: 0, protocol });
+    }
+  }
+
+  return {
+    id: record.Id,
+    name: (record.Name ?? "").replace(/^\//, ""),
+    service: record.Config?.Labels?.["com.docker.compose.service"] || fallbackService,
+    state,
+    status: formatInspectStatus(state, health, exitCode),
+    health,
+    exitCode,
+    publishers,
+  };
+};
+
 /**
  * Parses `docker compose port <service> <port>` output (for example `0.0.0.0:54321` or `[::]:54321`).
  * Wildcard bind addresses are normalized to `127.0.0.1` so HTTP clients and DB drivers can connect directly.
@@ -275,14 +371,13 @@ export const parseComposePort = (stdout: string): { host: string; port: number }
     throw new Error(`Unexpected docker compose port output: "${chosen}"`);
   }
 
-  const rawHost = chosen.slice(0, lastColon).replace(/^\[|\]$/g, "");
+  const rawHost = chosen.slice(0, lastColon);
   const port = Number.parseInt(chosen.slice(lastColon + 1), 10);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`Invalid port in docker compose port output: "${chosen}"`);
   }
 
-  const host = rawHost === "" || rawHost === "0.0.0.0" || rawHost === "::" || rawHost === "*" ? "127.0.0.1" : rawHost;
-  return { host, port };
+  return { host: normalizeHostAddress(rawHost), port };
 };
 
 /** Safe summary for timeout errors and failure evidence — never includes container env vars. */
@@ -320,6 +415,8 @@ const matchesPattern = (text: string, pattern: string | RegExp): boolean =>
 
 export const createComposeClient = (target: ComposeTarget, options: ComposeClientOptions = {}): ComposeClient => {
   const rootDir = options.rootDir ?? target.cwd;
+  const socketPath = resolveDockerSocketPath();
+  const engine = socketPath ? createDockerEngineClient(socketPath) : null;
 
   const execCompose = (
     subArgs: readonly string[],
@@ -341,7 +438,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
       signal: opts.ignoreSignal ? undefined : options.signal,
     });
 
-  const ps: ComposeClient["ps"] = async (psOptions = {}) => {
+  const psCli: ComposeClient["ps"] = async (psOptions = {}) => {
     const args = ["ps", "--format", "json"];
     if (psOptions.all !== false) {
       args.push("--all");
@@ -353,12 +450,71 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return parseComposePsJson(stdout);
   };
 
+  const ps: ComposeClient["ps"] = async (psOptions = {}) => {
+    if (engine && (!psOptions.profiles || psOptions.profiles.length === 0)) {
+      try {
+        const records = await engine.listProjectContainers(target.projectName, {
+          all: psOptions.all,
+          services: psOptions.services,
+          timeoutMs: DEFAULT_CMD_TIMEOUT_MS,
+          signal: options.signal,
+          commandDescription: "compose ps",
+        });
+        return records.map(mapDockerSummaryToContainer);
+      } catch (error) {
+        if (!isSocketUnavailableError(error)) {
+          throw error;
+        }
+      }
+    }
+    return psCli(psOptions);
+  };
+
   const inspect: ComposeClient["inspect"] = async (service) => {
-    const containers = await ps({ services: [service], all: true });
+    if (engine) {
+      try {
+        const record = await engine.inspectServiceContainer(target.projectName, service, {
+          timeoutMs: DEFAULT_CMD_TIMEOUT_MS,
+          signal: options.signal,
+          commandDescription: `compose inspect ${service}`,
+        });
+        return record ? mapDockerInspectToContainer(record, service) : null;
+      } catch (error) {
+        if (!isSocketUnavailableError(error)) {
+          throw error;
+        }
+      }
+    }
+    const containers = await psCli({ services: [service], all: true });
     return containers.find((container) => container.service === service) ?? containers[0] ?? null;
   };
 
   const port: ComposeClient["port"] = async (service, containerPort, portOptions = {}) => {
+    if (engine && (portOptions.index === undefined || portOptions.index === 1)) {
+      try {
+        const record = await engine.inspectServiceContainer(target.projectName, service, {
+          timeoutMs: DEFAULT_CMD_TIMEOUT_MS,
+          signal: options.signal,
+          commandDescription: `compose port ${service} ${containerPort}`,
+        });
+        if (record) {
+          const container = mapDockerInspectToContainer(record, service);
+          const wantedProtocol = portOptions.protocol ?? "tcp";
+          const matches = container.publishers.filter(
+            (entry) =>
+              entry.targetPort === containerPort && entry.protocol === wantedProtocol && entry.publishedPort > 0
+          );
+          if (matches.length > 0) {
+            const chosen = matches.find((entry) => !entry.url.includes(":")) ?? matches[0]!;
+            return { host: normalizeHostAddress(chosen.url), port: chosen.publishedPort };
+          }
+        }
+      } catch (error) {
+        if (!isSocketUnavailableError(error)) {
+          throw error;
+        }
+      }
+    }
     const args = ["port"];
     if (portOptions.protocol) {
       args.push("--protocol", portOptions.protocol);
@@ -459,6 +615,25 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
   };
 
   const logs: ComposeClient["logs"] = async (service, logsOptions = {}) => {
+    if (engine) {
+      try {
+        const text = await engine.getServiceLogs(target.projectName, service, {
+          tailLines: logsOptions.tailLines,
+          since: logsOptions.since,
+          timestamps: logsOptions.timestamps,
+          timeoutMs: logsOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+          signal: options.signal,
+          commandDescription: `compose logs ${service}`,
+        });
+        if (text !== null) {
+          return text;
+        }
+      } catch (error) {
+        if (!isSocketUnavailableError(error)) {
+          throw error;
+        }
+      }
+    }
     const args = ["logs", "--no-color", "--no-log-prefix"];
     if (logsOptions.tailLines !== undefined) {
       args.push("--tail", String(logsOptions.tailLines));
@@ -532,7 +707,11 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
       if (restored) return;
       restored = true;
       try {
-        await execCompose(["start", service], { timeoutMs: actionTimeoutMs, ignoreSignal: true });
+        try {
+          await execCompose(["start", service], { timeoutMs: actionTimeoutMs, ignoreSignal: true });
+        } finally {
+          invalidateStackContainerCache(target.projectName, [service]);
+        }
         if (!(await inspect(service))) {
           throw new Error(`Service "${service}" has no container to start`);
         }
@@ -550,15 +729,19 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     };
 
     try {
-      if (outageOptions.kill) {
-        const args = ["kill"];
-        if (outageOptions.signal) {
-          args.push("--signal", outageOptions.signal);
+      try {
+        if (outageOptions.kill) {
+          const args = ["kill"];
+          if (outageOptions.signal) {
+            args.push("--signal", outageOptions.signal);
+          }
+          args.push(service);
+          await execCompose(args, { timeoutMs: actionTimeoutMs });
+        } else {
+          await execCompose(["stop", service], { timeoutMs: actionTimeoutMs });
         }
-        args.push(service);
-        await execCompose(args, { timeoutMs: actionTimeoutMs });
-      } else {
-        await execCompose(["stop", service], { timeoutMs: actionTimeoutMs });
+      } finally {
+        invalidateStackContainerCache(target.projectName, [service]);
       }
       await waitForStopped(service, { timeoutMs: actionTimeoutMs });
     } catch (error) {
@@ -616,27 +799,61 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
       for (const service of upOptions.services ?? []) {
         args.push(service);
       }
-      await execCompose(args, {
-        profiles: upOptions.profiles,
-        timeoutMs: upOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
-        env: upOptions.env,
-      });
+      try {
+        await execCompose(args, {
+          profiles: upOptions.profiles,
+          timeoutMs: upOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
+          env: upOptions.env,
+        });
+      } finally {
+        invalidateStackContainerCache(target.projectName);
+      }
     },
     down: async (downOptions = {}) => {
       const args = ["down"];
       if (downOptions.volumes) args.push("--volumes");
       if (downOptions.removeOrphans) args.push("--remove-orphans");
-      await execCompose(args, {
-        profiles: downOptions.profiles,
-        timeoutMs: downOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
-        ignoreSignal: true,
-      });
+      try {
+        await execCompose(args, {
+          profiles: downOptions.profiles,
+          timeoutMs: downOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
+          ignoreSignal: true,
+        });
+      } finally {
+        invalidateStackContainerCache(target.projectName);
+      }
     },
     ps,
     inspect,
     port,
     url,
     exec: async (service, command, execOptions = {}) => {
+      if (engine && command.length > 0) {
+        try {
+          const result = await engine.execInService(target.projectName, service, command, {
+            user: execOptions.user,
+            workdir: execOptions.workdir,
+            env: execOptions.env,
+            input: execOptions.input,
+            timeoutMs: execOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+            signal: options.signal,
+            private: execOptions.private,
+            commandDescription: `compose exec ${service} ${command.join(" ")}`,
+          });
+          if (result !== null) {
+            return result;
+          }
+        } catch (error) {
+          if (error instanceof CommandCanceledError || error instanceof CommandTimeoutError) {
+            throw error;
+          }
+          // Only fall back to CLI on transport unavailability; pre-start HTTP 400/404/409 already
+          // return `null` from `execInService`, while post-start errors must not re-run the command.
+          if (!isSocketUnavailableError(error)) {
+            throw error;
+          }
+        }
+      }
       const args = ["exec", "-T"];
       if (execOptions.user) args.push("--user", execOptions.user);
       if (execOptions.workdir) args.push("--workdir", execOptions.workdir);
@@ -672,19 +889,39 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     },
     logs,
     start: async (services, opts = {}) => {
-      await execCompose(["start", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
+      const list = toServiceList(services);
+      try {
+        await execCompose(["start", ...list], { timeoutMs: opts.timeoutMs });
+      } finally {
+        invalidateStackContainerCache(target.projectName, list);
+      }
     },
     stop: async (services, opts = {}) => {
-      await execCompose(["stop", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
+      const list = toServiceList(services);
+      try {
+        await execCompose(["stop", ...list], { timeoutMs: opts.timeoutMs });
+      } finally {
+        invalidateStackContainerCache(target.projectName, list);
+      }
     },
     kill: async (services, opts = {}) => {
+      const list = toServiceList(services);
       const args = ["kill"];
       if (opts.signal) args.push("--signal", opts.signal);
-      args.push(...toServiceList(services));
-      await execCompose(args, { timeoutMs: opts.timeoutMs });
+      args.push(...list);
+      try {
+        await execCompose(args, { timeoutMs: opts.timeoutMs });
+      } finally {
+        invalidateStackContainerCache(target.projectName, list);
+      }
     },
     restart: async (services, opts = {}) => {
-      await execCompose(["restart", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
+      const list = toServiceList(services);
+      try {
+        await execCompose(["restart", ...list], { timeoutMs: opts.timeoutMs });
+      } finally {
+        invalidateStackContainerCache(target.projectName, list);
+      }
     },
     pause: async (services, opts = {}) => {
       await execCompose(["pause", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });

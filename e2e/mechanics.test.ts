@@ -44,11 +44,51 @@ describe("exec, run, logs and exit waits", () => {
     expect(failed.status).toBe(4);
   });
 
+  test("exec forwards env, workdir, user, and separates stdout from stderr", async ({ compose }) => {
+    const result = await compose.exec(
+      "worker",
+      ["sh", "-c", 'printf "%s|%s|%s\\n" "$(pwd)" "$(id -un)" "$GREETING"; echo "err-line" >&2; exit 7'],
+      {
+        workdir: "/tmp",
+        user: "nobody",
+        env: { GREETING: "hello=world" },
+      }
+    );
+
+    expect(result.status).toBe(7);
+    expect(result.stdout).toBe("/tmp|nobody|hello=world\n");
+    expect(result.stderr).toBe("err-line\n");
+  });
+
+  test("recreating a service invalidates cached container IDs for inspect, exec, and logs", async ({ compose }) => {
+    const before = await compose.inspect("worker");
+    expect(before?.id).toBeTruthy();
+
+    // Kill first so `up --force-recreate` does not wait 10s for `sleep 600` to ignore SIGTERM.
+    await compose.kill("worker");
+    await compose.up({ services: ["worker"], forceRecreate: true });
+    const after = await compose.waitForRunning("worker");
+
+    expect(after.id).toBeTruthy();
+    expect(after.id).not.toBe(before!.id);
+
+    const execResult = await compose.exec("worker", ["echo", "fresh-container"]);
+    expect(execResult.status).toBe(0);
+    expect(execResult.stdout).toBe("fresh-container\n");
+
+    const logText = await compose.waitForLogs("worker", "worker-ready");
+    expect(logText).toContain("worker-booted");
+  });
+
   test("logs and waitForLogs observe container output", async ({ compose }) => {
     const text = await compose.waitForLogs("worker", ["worker-booted", /worker-ready/]);
 
     expect(text).toContain("worker-booted");
     expect(text).toContain("worker-ready");
+
+    // RFC3339 `since` must be accepted on the Engine fast path (converted to unix seconds).
+    const sinceLogs = await compose.logs("worker", { since: "2020-01-01T00:00:00Z" });
+    expect(sinceLogs).toContain("worker-booted");
   });
 
   test("run executes a one-off profiled service and waitForExit observes exited containers", async ({ compose }) => {
