@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearAllStackContainerCaches, DockerHttpError } from "./docker-engine.ts";
 import type { RunResult } from "./process.ts";
+import { createTestProfiler } from "./profile.ts";
 
 const runMock = vi.fn<(...args: unknown[]) => Promise<RunResult>>();
 const runCheckedMock = vi.fn<(...args: unknown[]) => Promise<RunResult>>();
@@ -401,5 +402,58 @@ describe("ComposeClient CLI fallback", () => {
     const compose = createComposeClient(target);
     await expect(compose.exec("web", ["non-idempotent-cmd"])).rejects.toBeInstanceOf(DockerHttpError);
     expect(runMock).not.toHaveBeenCalled();
+  });
+
+  it("profiles compose operations across both Engine socket and CLI fallback without double-counting waits", async () => {
+    const { socketPath } = await startMockEngine({
+      getContainers: () => [
+        { id: "cid-web", service: "web", state: "running", health: "healthy", hostPort: 54321, logs: "ready-line\n" },
+      ],
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    runCheckedMock.mockResolvedValue(okResult());
+    runMock.mockResolvedValue(okResult("cli-exec-out\n"));
+
+    const socketProfiler = createTestProfiler();
+    socketProfiler.startBody();
+    const fastClient = createComposeClient(target, { profiler: socketProfiler });
+
+    await fastClient.exec("web", ["echo", "hi"]);
+    await fastClient.logs("web");
+    await fastClient.url("web", 80); // Must record 1 inspect, not 2 (url + internal port).
+    await fastClient.restart("web");
+    await fastClient.waitForHealthy("web"); // Must record 1 waitFor and NOT inflate inspect count.
+    await fastClient.waitForLogs("web", "ready-line"); // Must record 1 waitFor and NOT inflate logs count.
+    socketProfiler.finish();
+
+    const fastReport = socketProfiler.toReport();
+    expect(fastReport.operations.exec?.count).toBe(1);
+    expect(fastReport.operations.logs?.count).toBe(1);
+    expect(fastReport.operations.inspect?.count).toBe(1);
+    expect(fastReport.operations.lifecycle?.count).toBe(1);
+    expect(fastReport.operations.waitFor?.count).toBe(2);
+    expect(fastReport.waits.map((w) => w.describe)).toEqual([
+      'service "web" to become healthy',
+      'logs of "web" matching ready-line',
+    ]);
+
+    // CLI fallback path (remote DOCKER_HOST) records the exact same operation groups.
+    process.env.DOCKER_HOST = "tcp://127.0.0.1:2375";
+    runCheckedMock.mockResolvedValueOnce(okResult("cli-logs\n"));
+    runCheckedMock.mockResolvedValueOnce(okResult());
+
+    const cliProfiler = createTestProfiler();
+    cliProfiler.startBody();
+    const cliClient = createComposeClient(target, { profiler: cliProfiler });
+
+    await cliClient.exec("web", ["echo", "fallback"]);
+    await cliClient.logs("web");
+    await cliClient.stop("web");
+    cliProfiler.finish();
+
+    const cliReport = cliProfiler.toReport();
+    expect(cliReport.operations.exec?.count).toBe(1);
+    expect(cliReport.operations.logs?.count).toBe(1);
+    expect(cliReport.operations.lifecycle?.count).toBe(1);
   });
 });

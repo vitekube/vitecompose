@@ -7,6 +7,7 @@ import {
   type DockerContainerSummaryRecord,
 } from "./docker-engine.ts";
 import { CommandCanceledError, CommandTimeoutError, run, runChecked, type RunResult } from "./process.ts";
+import { runWithProfiler, type ProfileOperationGroup, type TestProfiler } from "./profile.ts";
 import { waitFor, type WaitOptions } from "./wait.ts";
 
 export type ComposeTarget = {
@@ -61,6 +62,8 @@ export type ComposeClientOptions = {
   signal?: AbortSignal;
   /** Called when an operation damaged shared stack state and could not restore it. */
   onEnvironmentDamaged?: (reason: string) => Promise<void> | void;
+  /** Optional profiler to record `compose.*` operation counts and timings. */
+  profiler?: TestProfiler;
 };
 
 export type ComposeUpOptions = {
@@ -417,6 +420,19 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
   const rootDir = options.rootDir ?? target.cwd;
   const socketPath = resolveDockerSocketPath();
   const engine = socketPath ? createDockerEngineClient(socketPath) : null;
+  const profiler = options.profiler;
+
+  const track = async <T>(group: ProfileOperationGroup, fn: () => Promise<T>): Promise<T> => {
+    if (!profiler) return fn();
+    const startedAt = profiler.now();
+    try {
+      return await fn();
+    } finally {
+      profiler.recordOperation(group, profiler.now() - startedAt);
+    }
+  };
+
+  const withClientProfiler = <T>(fn: () => Promise<T>): Promise<T> => (profiler ? runWithProfiler(profiler, fn) : fn());
 
   const execCompose = (
     subArgs: readonly string[],
@@ -450,7 +466,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return parseComposePsJson(stdout);
   };
 
-  const ps: ComposeClient["ps"] = async (psOptions = {}) => {
+  const psRaw: ComposeClient["ps"] = async (psOptions = {}) => {
     if (engine && (!psOptions.profiles || psOptions.profiles.length === 0)) {
       try {
         const records = await engine.listProjectContainers(target.projectName, {
@@ -470,7 +486,9 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return psCli(psOptions);
   };
 
-  const inspect: ComposeClient["inspect"] = async (service) => {
+  const ps: ComposeClient["ps"] = (psOptions = {}) => track("inspect", () => psRaw(psOptions));
+
+  const inspectRaw: ComposeClient["inspect"] = async (service) => {
     if (engine) {
       try {
         const record = await engine.inspectServiceContainer(target.projectName, service, {
@@ -489,7 +507,9 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return containers.find((container) => container.service === service) ?? containers[0] ?? null;
   };
 
-  const port: ComposeClient["port"] = async (service, containerPort, portOptions = {}) => {
+  const inspect: ComposeClient["inspect"] = (service) => track("inspect", () => inspectRaw(service));
+
+  const portRaw: ComposeClient["port"] = async (service, containerPort, portOptions = {}) => {
     if (engine && (portOptions.index === undefined || portOptions.index === 1)) {
       try {
         const record = await engine.inspectServiceContainer(target.projectName, service, {
@@ -527,94 +547,108 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return parseComposePort(stdout);
   };
 
-  const url: ComposeClient["url"] = async (service, containerPort, urlOptions = {}) => {
-    const binding = await port(service, containerPort, { index: urlOptions.index });
+  const port: ComposeClient["port"] = (service, containerPort, portOptions = {}) =>
+    track("inspect", () => portRaw(service, containerPort, portOptions));
+
+  const urlRaw: ComposeClient["url"] = async (service, containerPort, urlOptions = {}) => {
+    const binding = await portRaw(service, containerPort, { index: urlOptions.index });
     const protocol = urlOptions.protocol ?? "http";
     const rawPath = urlOptions.path ?? "";
     const path = rawPath === "" ? "" : rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
     return `${protocol}://${binding.host}:${binding.port}${path}`;
   };
 
+  const url: ComposeClient["url"] = (service, containerPort, urlOptions = {}) =>
+    track("inspect", () => urlRaw(service, containerPort, urlOptions));
+
   const waitForRunning: ComposeClient["waitForRunning"] = async (service, waitOptions = {}) => {
-    const container = await waitFor(
-      () => inspect(service),
-      (current) => {
-        if (!current) return false;
-        if (current.state === "exited" || current.state === "dead") {
-          throw new Error(
-            `Service "${service}" terminated while waiting to run (state=${current.state}, exitCode=${current.exitCode}, status=${current.status})`
-          );
+    const container = await withClientProfiler(() =>
+      waitFor(
+        () => inspectRaw(service),
+        (current) => {
+          if (!current) return false;
+          if (current.state === "exited" || current.state === "dead") {
+            throw new Error(
+              `Service "${service}" terminated while waiting to run (state=${current.state}, exitCode=${current.exitCode}, status=${current.status})`
+            );
+          }
+          return current.state === "running";
+        },
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? 500,
+          signal: waitOptions.signal ?? options.signal,
+          describe: `service "${service}" to be running`,
+          summarize: summarizeContainer,
         }
-        return current.state === "running";
-      },
-      {
-        timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-        intervalMs: waitOptions.intervalMs ?? 500,
-        signal: waitOptions.signal ?? options.signal,
-        describe: `service "${service}" to be running`,
-        summarize: summarizeContainer,
-      }
+      )
     );
     return container!;
   };
 
   const waitForHealthy: ComposeClient["waitForHealthy"] = async (service, waitOptions = {}) => {
-    const container = await waitFor(
-      () => inspect(service),
-      (current) => {
-        if (!current) return false;
-        if (current.state === "exited" || current.state === "dead") {
-          throw new Error(
-            `Service "${service}" terminated while waiting for health (state=${current.state}, exitCode=${current.exitCode}, status=${current.status})`
-          );
+    const container = await withClientProfiler(() =>
+      waitFor(
+        () => inspectRaw(service),
+        (current) => {
+          if (!current) return false;
+          if (current.state === "exited" || current.state === "dead") {
+            throw new Error(
+              `Service "${service}" terminated while waiting for health (state=${current.state}, exitCode=${current.exitCode}, status=${current.status})`
+            );
+          }
+          if (current.health === "unhealthy") {
+            throw new Error(`Service "${service}" became unhealthy (status=${current.status})`);
+          }
+          if (current.state !== "running") return false;
+          // Services without a Docker HEALTHCHECK report empty or "none" health; running counts as ready.
+          return current.health === "healthy" || current.health === "" || current.health === "none";
+        },
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? 500,
+          signal: waitOptions.signal ?? options.signal,
+          describe: `service "${service}" to become healthy`,
+          summarize: summarizeContainer,
         }
-        if (current.health === "unhealthy") {
-          throw new Error(`Service "${service}" became unhealthy (status=${current.status})`);
-        }
-        if (current.state !== "running") return false;
-        // Services without a Docker HEALTHCHECK report empty or "none" health; running counts as ready.
-        return current.health === "healthy" || current.health === "" || current.health === "none";
-      },
-      {
-        timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-        intervalMs: waitOptions.intervalMs ?? 500,
-        signal: waitOptions.signal ?? options.signal,
-        describe: `service "${service}" to become healthy`,
-        summarize: summarizeContainer,
-      }
+      )
     );
     return container!;
   };
 
   const waitForStopped: ComposeClient["waitForStopped"] = async (service, waitOptions = {}) =>
-    waitFor(
-      () => inspect(service),
-      (current) => current === null || (current.state !== "running" && current.state !== "restarting"),
-      {
-        timeoutMs: waitOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
-        intervalMs: waitOptions.intervalMs ?? 250,
-        signal: waitOptions.signal ?? options.signal,
-        describe: `service "${service}" to stop`,
-        summarize: summarizeContainer,
-      }
+    withClientProfiler(() =>
+      waitFor(
+        () => inspectRaw(service),
+        (current) => current === null || (current.state !== "running" && current.state !== "restarting"),
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? 250,
+          signal: waitOptions.signal ?? options.signal,
+          describe: `service "${service}" to stop`,
+          summarize: summarizeContainer,
+        }
+      )
     );
 
   const waitForExit: ComposeClient["waitForExit"] = async (service, waitOptions = {}) => {
-    const container = await waitFor(
-      () => inspect(service),
-      (current) => current !== null && current.state === "exited",
-      {
-        timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-        intervalMs: waitOptions.intervalMs ?? 500,
-        signal: waitOptions.signal ?? options.signal,
-        describe: `service "${service}" to exit`,
-        summarize: summarizeContainer,
-      }
+    const container = await withClientProfiler(() =>
+      waitFor(
+        () => inspectRaw(service),
+        (current) => current !== null && current.state === "exited",
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? 500,
+          signal: waitOptions.signal ?? options.signal,
+          describe: `service "${service}" to exit`,
+          summarize: summarizeContainer,
+        }
+      )
     );
     return container!;
   };
 
-  const logs: ComposeClient["logs"] = async (service, logsOptions = {}) => {
+  const logsRaw: ComposeClient["logs"] = async (service, logsOptions = {}) => {
     if (engine) {
       try {
         const text = await engine.getServiceLogs(target.projectName, service, {
@@ -649,23 +683,27 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return [stdout, stderr].filter((part) => part.length > 0).join("\n");
   };
 
+  const logs: ComposeClient["logs"] = (service, logsOptions = {}) => track("logs", () => logsRaw(service, logsOptions));
+
   const waitForLogs: ComposeClient["waitForLogs"] = async (service, patterns, waitOptions = {}) => {
     const required = Array.isArray(patterns) ? patterns : [patterns];
-    return waitFor(
-      () => logs(service, { tailLines: waitOptions.tailLines ?? 500 }),
-      (text) => required.every((pattern) => matchesPattern(text, pattern)),
-      {
-        timeoutMs: waitOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
-        intervalMs: waitOptions.intervalMs ?? 500,
-        signal: waitOptions.signal ?? options.signal,
-        describe: `logs of "${service}" matching ${required.map(String).join(", ")}`,
-        summarize: (text) => ({ tail: text.slice(-400) }),
-      }
+    return withClientProfiler(() =>
+      waitFor(
+        () => logsRaw(service, { tailLines: waitOptions.tailLines ?? 500 }),
+        (text) => required.every((pattern) => matchesPattern(text, pattern)),
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? 500,
+          signal: waitOptions.signal ?? options.signal,
+          describe: `logs of "${service}" matching ${required.map(String).join(", ")}`,
+          summarize: (text) => ({ tail: text.slice(-400) }),
+        }
+      )
     );
   };
 
   const waitForHttp: ComposeClient["waitForHttp"] = async (service, containerPort, waitOptions = {}) => {
-    const endpoint = await url(service, containerPort, {
+    const endpoint = await urlRaw(service, containerPort, {
       protocol: waitOptions.protocol,
       path: waitOptions.path,
     });
@@ -676,23 +714,25 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
           ? (status: number) => status === waitOptions.expectedStatus
           : (status: number) => status >= 200 && status < 300;
 
-    await waitFor(
-      async () => {
-        try {
-          const response = await fetch(endpoint, { signal: waitOptions.signal ?? options.signal });
-          return { ok: checkStatus(response.status), status: response.status };
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    await withClientProfiler(() =>
+      waitFor(
+        async () => {
+          try {
+            const response = await fetch(endpoint, { signal: waitOptions.signal ?? options.signal });
+            return { ok: checkStatus(response.status), status: response.status };
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) };
+          }
+        },
+        (result) => result.ok,
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? 500,
+          signal: waitOptions.signal ?? options.signal,
+          describe: `HTTP ready at ${endpoint}`,
+          summarize: (result) => result,
         }
-      },
-      (result) => result.ok,
-      {
-        timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-        intervalMs: waitOptions.intervalMs ?? 500,
-        signal: waitOptions.signal ?? options.signal,
-        describe: `HTTP ready at ${endpoint}`,
-        summarize: (result) => result,
-      }
+      )
     );
     return endpoint;
   };
@@ -707,12 +747,14 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
       if (restored) return;
       restored = true;
       try {
-        try {
-          await execCompose(["start", service], { timeoutMs: actionTimeoutMs, ignoreSignal: true });
-        } finally {
-          invalidateStackContainerCache(target.projectName, [service]);
-        }
-        if (!(await inspect(service))) {
+        await track("lifecycle", async () => {
+          try {
+            await execCompose(["start", service], { timeoutMs: actionTimeoutMs, ignoreSignal: true });
+          } finally {
+            invalidateStackContainerCache(target.projectName, [service]);
+          }
+        });
+        if (!(await inspectRaw(service))) {
           throw new Error(`Service "${service}" has no container to start`);
         }
         if (waitMode === "healthy") {
@@ -729,20 +771,22 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     };
 
     try {
-      try {
-        if (outageOptions.kill) {
-          const args = ["kill"];
-          if (outageOptions.signal) {
-            args.push("--signal", outageOptions.signal);
+      await track("lifecycle", async () => {
+        try {
+          if (outageOptions.kill) {
+            const args = ["kill"];
+            if (outageOptions.signal) {
+              args.push("--signal", outageOptions.signal);
+            }
+            args.push(service);
+            await execCompose(args, { timeoutMs: actionTimeoutMs });
+          } else {
+            await execCompose(["stop", service], { timeoutMs: actionTimeoutMs });
           }
-          args.push(service);
-          await execCompose(args, { timeoutMs: actionTimeoutMs });
-        } else {
-          await execCompose(["stop", service], { timeoutMs: actionTimeoutMs });
+        } finally {
+          invalidateStackContainerCache(target.projectName, [service]);
         }
-      } finally {
-        invalidateStackContainerCache(target.projectName, [service]);
-      }
+      });
       await waitForStopped(service, { timeoutMs: actionTimeoutMs });
     } catch (error) {
       await restore().catch(() => {});
@@ -764,7 +808,9 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
       if (restored) return;
       restored = true;
       try {
-        await execCompose(["unpause", service], { timeoutMs: restoreTimeoutMs, ignoreSignal: true });
+        await track("lifecycle", () =>
+          execCompose(["unpause", service], { timeoutMs: restoreTimeoutMs, ignoreSignal: true })
+        );
         await waitForRunning(service, { timeoutMs: restoreTimeoutMs, signal: undefined });
       } catch (error) {
         await options.onEnvironmentDamaged?.(
@@ -775,7 +821,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     };
 
     try {
-      await execCompose(["pause", service], { timeoutMs: actionTimeoutMs });
+      await track("lifecycle", () => execCompose(["pause", service], { timeoutMs: actionTimeoutMs }));
     } catch (error) {
       await restore().catch(() => {});
       throw error;
@@ -790,145 +836,155 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
   return {
     target,
     rootDir,
-    up: async (upOptions = {}) => {
-      const args = ["up", "-d"];
-      if (upOptions.build) args.push("--build");
-      if (upOptions.forceRecreate) args.push("--force-recreate");
-      if (upOptions.noDeps) args.push("--no-deps");
-      if (upOptions.wait) args.push("--wait");
-      for (const service of upOptions.services ?? []) {
-        args.push(service);
-      }
-      try {
-        await execCompose(args, {
-          profiles: upOptions.profiles,
-          timeoutMs: upOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
-          env: upOptions.env,
-        });
-      } finally {
-        invalidateStackContainerCache(target.projectName);
-      }
-    },
-    down: async (downOptions = {}) => {
-      const args = ["down"];
-      if (downOptions.volumes) args.push("--volumes");
-      if (downOptions.removeOrphans) args.push("--remove-orphans");
-      try {
-        await execCompose(args, {
-          profiles: downOptions.profiles,
-          timeoutMs: downOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
-          ignoreSignal: true,
-        });
-      } finally {
-        invalidateStackContainerCache(target.projectName);
-      }
-    },
+    up: (upOptions = {}) =>
+      track("lifecycle", async () => {
+        const args = ["up", "-d"];
+        if (upOptions.build) args.push("--build");
+        if (upOptions.forceRecreate) args.push("--force-recreate");
+        if (upOptions.noDeps) args.push("--no-deps");
+        if (upOptions.wait) args.push("--wait");
+        for (const service of upOptions.services ?? []) {
+          args.push(service);
+        }
+        try {
+          await execCompose(args, {
+            profiles: upOptions.profiles,
+            timeoutMs: upOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
+            env: upOptions.env,
+          });
+        } finally {
+          invalidateStackContainerCache(target.projectName);
+        }
+      }),
+    down: (downOptions = {}) =>
+      track("lifecycle", async () => {
+        const args = ["down"];
+        if (downOptions.volumes) args.push("--volumes");
+        if (downOptions.removeOrphans) args.push("--remove-orphans");
+        try {
+          await execCompose(args, {
+            profiles: downOptions.profiles,
+            timeoutMs: downOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
+            ignoreSignal: true,
+          });
+        } finally {
+          invalidateStackContainerCache(target.projectName);
+        }
+      }),
     ps,
     inspect,
     port,
     url,
-    exec: async (service, command, execOptions = {}) => {
-      if (engine && command.length > 0) {
-        try {
-          const result = await engine.execInService(target.projectName, service, command, {
-            user: execOptions.user,
-            workdir: execOptions.workdir,
-            env: execOptions.env,
-            input: execOptions.input,
-            timeoutMs: execOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
-            signal: options.signal,
-            private: execOptions.private,
-            commandDescription: `compose exec ${service} ${command.join(" ")}`,
-          });
-          if (result !== null) {
-            return result;
-          }
-        } catch (error) {
-          if (error instanceof CommandCanceledError || error instanceof CommandTimeoutError) {
-            throw error;
-          }
-          // Only fall back to CLI on transport unavailability; pre-start HTTP 400/404/409 already
-          // return `null` from `execInService`, while post-start errors must not re-run the command.
-          if (!isSocketUnavailableError(error)) {
-            throw error;
+    exec: (service, command, execOptions = {}) =>
+      track("exec", async () => {
+        if (engine && command.length > 0) {
+          try {
+            const result = await engine.execInService(target.projectName, service, command, {
+              user: execOptions.user,
+              workdir: execOptions.workdir,
+              env: execOptions.env,
+              input: execOptions.input,
+              timeoutMs: execOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+              signal: options.signal,
+              private: execOptions.private,
+              commandDescription: `compose exec ${service} ${command.join(" ")}`,
+            });
+            if (result !== null) {
+              return result;
+            }
+          } catch (error) {
+            if (error instanceof CommandCanceledError || error instanceof CommandTimeoutError) {
+              throw error;
+            }
+            // Only fall back to CLI on transport unavailability; pre-start HTTP 400/404/409 already
+            // return `null` from `execInService`, while post-start errors must not re-run the command.
+            if (!isSocketUnavailableError(error)) {
+              throw error;
+            }
           }
         }
-      }
-      const args = ["exec", "-T"];
-      if (execOptions.user) args.push("--user", execOptions.user);
-      if (execOptions.workdir) args.push("--workdir", execOptions.workdir);
-      for (const [key, value] of Object.entries(execOptions.env ?? {})) {
-        args.push("--env", `${key}=${value}`);
-      }
-      args.push(service, ...command);
-      return run("docker", [...composeBaseArgs(target), ...args], {
-        cwd: target.cwd,
-        input: execOptions.input,
-        private: execOptions.private,
-        timeoutMs: execOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
-        signal: options.signal,
-      });
-    },
-    run: async (service, command = [], runOptions = {}) => {
-      const args = ["run", "-T"];
-      if (runOptions.rm !== false) args.push("--rm");
-      if (runOptions.noDeps) args.push("--no-deps");
-      if (runOptions.user) args.push("--user", runOptions.user);
-      if (runOptions.workdir) args.push("--workdir", runOptions.workdir);
-      for (const [key, value] of Object.entries(runOptions.env ?? {})) {
-        args.push("--env", `${key}=${value}`);
-      }
-      args.push(service, ...command);
-      return run("docker", [...composeBaseArgs(target), ...args], {
-        cwd: target.cwd,
-        input: runOptions.input,
-        private: runOptions.private,
-        timeoutMs: runOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
-        signal: options.signal,
-      });
-    },
+        const args = ["exec", "-T"];
+        if (execOptions.user) args.push("--user", execOptions.user);
+        if (execOptions.workdir) args.push("--workdir", execOptions.workdir);
+        for (const [key, value] of Object.entries(execOptions.env ?? {})) {
+          args.push("--env", `${key}=${value}`);
+        }
+        args.push(service, ...command);
+        return run("docker", [...composeBaseArgs(target), ...args], {
+          cwd: target.cwd,
+          input: execOptions.input,
+          private: execOptions.private,
+          timeoutMs: execOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+          signal: options.signal,
+        });
+      }),
+    run: (service, command = [], runOptions = {}) =>
+      track("run", async () => {
+        const args = ["run", "-T"];
+        if (runOptions.rm !== false) args.push("--rm");
+        if (runOptions.noDeps) args.push("--no-deps");
+        if (runOptions.user) args.push("--user", runOptions.user);
+        if (runOptions.workdir) args.push("--workdir", runOptions.workdir);
+        for (const [key, value] of Object.entries(runOptions.env ?? {})) {
+          args.push("--env", `${key}=${value}`);
+        }
+        args.push(service, ...command);
+        return run("docker", [...composeBaseArgs(target), ...args], {
+          cwd: target.cwd,
+          input: runOptions.input,
+          private: runOptions.private,
+          timeoutMs: runOptions.timeoutMs ?? DEFAULT_UP_TIMEOUT_MS,
+          signal: options.signal,
+        });
+      }),
     logs,
-    start: async (services, opts = {}) => {
-      const list = toServiceList(services);
-      try {
-        await execCompose(["start", ...list], { timeoutMs: opts.timeoutMs });
-      } finally {
-        invalidateStackContainerCache(target.projectName, list);
-      }
-    },
-    stop: async (services, opts = {}) => {
-      const list = toServiceList(services);
-      try {
-        await execCompose(["stop", ...list], { timeoutMs: opts.timeoutMs });
-      } finally {
-        invalidateStackContainerCache(target.projectName, list);
-      }
-    },
-    kill: async (services, opts = {}) => {
-      const list = toServiceList(services);
-      const args = ["kill"];
-      if (opts.signal) args.push("--signal", opts.signal);
-      args.push(...list);
-      try {
-        await execCompose(args, { timeoutMs: opts.timeoutMs });
-      } finally {
-        invalidateStackContainerCache(target.projectName, list);
-      }
-    },
-    restart: async (services, opts = {}) => {
-      const list = toServiceList(services);
-      try {
-        await execCompose(["restart", ...list], { timeoutMs: opts.timeoutMs });
-      } finally {
-        invalidateStackContainerCache(target.projectName, list);
-      }
-    },
-    pause: async (services, opts = {}) => {
-      await execCompose(["pause", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
-    },
-    unpause: async (services, opts = {}) => {
-      await execCompose(["unpause", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
-    },
+    start: (services, opts = {}) =>
+      track("lifecycle", async () => {
+        const list = toServiceList(services);
+        try {
+          await execCompose(["start", ...list], { timeoutMs: opts.timeoutMs });
+        } finally {
+          invalidateStackContainerCache(target.projectName, list);
+        }
+      }),
+    stop: (services, opts = {}) =>
+      track("lifecycle", async () => {
+        const list = toServiceList(services);
+        try {
+          await execCompose(["stop", ...list], { timeoutMs: opts.timeoutMs });
+        } finally {
+          invalidateStackContainerCache(target.projectName, list);
+        }
+      }),
+    kill: (services, opts = {}) =>
+      track("lifecycle", async () => {
+        const list = toServiceList(services);
+        const args = ["kill"];
+        if (opts.signal) args.push("--signal", opts.signal);
+        args.push(...list);
+        try {
+          await execCompose(args, { timeoutMs: opts.timeoutMs });
+        } finally {
+          invalidateStackContainerCache(target.projectName, list);
+        }
+      }),
+    restart: (services, opts = {}) =>
+      track("lifecycle", async () => {
+        const list = toServiceList(services);
+        try {
+          await execCompose(["restart", ...list], { timeoutMs: opts.timeoutMs });
+        } finally {
+          invalidateStackContainerCache(target.projectName, list);
+        }
+      }),
+    pause: (services, opts = {}) =>
+      track("lifecycle", async () => {
+        await execCompose(["pause", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
+      }),
+    unpause: (services, opts = {}) =>
+      track("lifecycle", async () => {
+        await execCompose(["unpause", ...toServiceList(services)], { timeoutMs: opts.timeoutMs });
+      }),
     waitForRunning,
     waitForHealthy,
     waitForStopped,

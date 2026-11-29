@@ -1,5 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 
+import { getActiveProfiler } from "./profile.ts";
+
 export type WaitOptions = {
   timeoutMs: number;
   intervalMs?: number;
@@ -26,12 +28,7 @@ export type WaitForOptions<T> = WaitOptions & {
   summarize?: (value: T) => unknown;
 };
 
-/**
- * Polls `read` until `predicate` accepts the value, and returns that value.
- * An error from `read` or `predicate` ends the wait: broken access must not look like "not ready yet",
- * and a predicate can throw to report a terminal failure immediately.
- */
-export const waitFor = async <T>(
+const waitForLoop = async <T>(
   read: () => Promise<T>,
   predicate: (value: T) => boolean,
   options: WaitForOptions<T>
@@ -49,5 +46,27 @@ export const waitFor = async <T>(
       throw new WaitTimeoutError(options.describe, options.timeoutMs, options.summarize?.(value));
     }
     await delay(intervalMs, undefined, { signal: options.signal });
+  }
+};
+
+/**
+ * Polls `read` until `predicate` accepts the value, and returns that value.
+ * An error from `read` or `predicate` ends the wait: broken access must not look like "not ready yet",
+ * and a predicate can throw to report a terminal failure immediately.
+ */
+export const waitFor = async <T>(
+  read: () => Promise<T>,
+  predicate: (value: T) => boolean,
+  options: WaitForOptions<T>
+): Promise<T> => {
+  const profiler = getActiveProfiler();
+  if (!profiler) {
+    return waitForLoop(read, predicate, options);
+  }
+  const startedAt = profiler.now();
+  try {
+    return await waitForLoop(read, predicate, options);
+  } finally {
+    profiler.recordWait(options.describe, profiler.now() - startedAt);
   }
 };

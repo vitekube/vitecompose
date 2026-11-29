@@ -39,10 +39,11 @@ const memberNames = (project: string): string[] => [`${project}-w1`, `${project}
 const runPool = async (project: string, env: Record<string, string> = {}, args: string[] = []) => {
   const reportDir = await mkdtemp(join(tmpdir(), "vitecompose-pool-report-"));
   try {
+    const { VITECOMPOSE_PROFILE: _ignored, ...baseEnv } = process.env;
     const result = await run(vitestBin, ["run", "--config", "vitest.config.ts", ...args], {
       cwd: poolFixtureDir,
       timeoutMs: 180_000,
-      env: { ...process.env, VITECOMPOSE_PROJECT: project, POOL_REPORT_DIR: reportDir, ...env },
+      env: { ...baseEnv, VITECOMPOSE_PROJECT: project, POOL_REPORT_DIR: reportDir, ...env },
     });
     const read = async (file: string): Promise<FileReport | undefined> =>
       JSON.parse(await readFile(join(reportDir, `${file}.json`), "utf8").catch(() => "null")) ?? undefined;
@@ -99,11 +100,17 @@ describe("stack pools", () => {
     expect(await listProjectContainers(project)).toEqual([]);
 
     const idsBefore = await Promise.all(memberNames(project).map(listProjectContainers));
-    const second = await runPool(project, { FIXTURE_REUSE: "1" });
+    expect(first.combined).not.toContain("Profile Summary");
+
+    const second = await runPool(project, { FIXTURE_REUSE: "1", VITECOMPOSE_PROFILE: "1" });
     expect(second.status, second.combined).toBe(0);
     for (const name of memberNames(project)) {
       expect(second.combined).toContain(`reusing Compose stack ${name}`);
     }
+    expect(second.combined).toContain("Profile Summary (2 tests)");
+    expect(second.combined).toContain("a.spec.ts > a runs on its own pool stack");
+    expect(second.combined).toContain("b.spec.ts > b runs on its own pool stack");
+    expect(second.combined).toContain("inspect");
     expect(await Promise.all(memberNames(project).map(listProjectContainers))).toEqual(idsBefore);
   });
 
