@@ -14,9 +14,9 @@ import {
   DockerSocketUnavailableError,
   getCachedContainerId,
   invalidateStackContainerCache,
-  isEngineSupportedSince,
   isSocketUnavailableError,
   resolveDockerSocketPath,
+  toEngineSinceParam,
   type DockerContainerInspectRecord,
   type DockerContainerSummaryRecord,
 } from "./docker-engine.ts";
@@ -194,13 +194,16 @@ describe("Docker stream demuxing and log decoding", () => {
     expect(decodeDockerLogs(raw, undefined)).toBe("raw tty line\r\n");
   });
 
-  it("identifies Engine-supported since values vs relative CLI durations", () => {
-    expect(isEngineSupportedSince("1700000000")).toBe(true);
-    expect(isEngineSupportedSince("2026-11-29T22:00:00Z")).toBe(true);
-    expect(isEngineSupportedSince("2026-11-29T22:00:00.123456+01:00")).toBe(true);
-    expect(isEngineSupportedSince("5m")).toBe(false);
-    expect(isEngineSupportedSince("1h30m")).toBe(false);
-    expect(isEngineSupportedSince("10s")).toBe(false);
+  it("converts numeric and RFC3339 since values to Engine unix seconds and rejects relative durations", () => {
+    expect(toEngineSinceParam("1700000000")).toBe("1700000000");
+    expect(toEngineSinceParam("1700000000.25")).toBe("1700000000.25");
+    expect(toEngineSinceParam("2020-01-01T00:00:00Z")).toBe("1577836800");
+    expect(toEngineSinceParam("2020-01-01")).toBe("1577836800");
+    expect(toEngineSinceParam("2026-11-29T22:00:00.123456+01:00")).toBe("1795986000.123456");
+    expect(toEngineSinceParam("2026-11-29T22:00:00+0100")).toBe("1795986000");
+    expect(toEngineSinceParam("5m")).toBeNull();
+    expect(toEngineSinceParam("1h30m")).toBeNull();
+    expect(toEngineSinceParam("10s")).toBeNull();
   });
 });
 
@@ -234,6 +237,18 @@ describe("DockerEngineClient over Unix socket", () => {
         Ports: [{ IP: "0.0.0.0", PrivatePort: 80, PublicPort: 54321, Type: "tcp" }],
       },
       {
+        Id: "cid-worker-1",
+        Names: ["/demo-worker-1"],
+        Labels: {
+          "com.docker.compose.project": "demo",
+          "com.docker.compose.service": "worker",
+          "com.docker.compose.container-number": "1",
+          "com.docker.compose.oneoff": "False",
+        },
+        State: "running",
+        Status: "Up 5 seconds",
+      },
+      {
         Id: "cid-oneoff",
         Names: ["/demo-oneshot-run-1"],
         Labels: {
@@ -256,6 +271,7 @@ describe("DockerEngineClient over Unix socket", () => {
       },
     };
 
+    let observedLogsSince: string | null = null;
     const { socketPath } = await startMockDockerServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://localhost");
       requests.push(`${req.method} ${url.pathname}`);
@@ -270,9 +286,10 @@ describe("DockerEngineClient over Unix socket", () => {
         res.end(JSON.stringify(inspectRecords["cid-web-1"]));
         return;
       }
-      if (url.pathname === "/containers/cid-web-1/logs") {
+      if (url.pathname === "/containers/cid-worker-1/logs") {
         expect(url.searchParams.get("tail")).toBe("25");
         expect(url.searchParams.get("timestamps")).toBe("1");
+        observedLogsSince = url.searchParams.get("since");
         res.writeHead(200, { "Content-Type": "application/vnd.docker.multiplexed-stream" });
         res.end(Buffer.concat([encodeFrame(1, "boot\n"), encodeFrame(2, "ready\n")]));
         return;
@@ -286,31 +303,41 @@ describe("DockerEngineClient over Unix socket", () => {
 
     // 1. ps filters out oneoff containers and orders replica #1 first, populating cache.
     const listed = await engine.listProjectContainers("demo", reqOpts);
-    expect(listed.map((c) => c.Id)).toEqual(["cid-web-1", "cid-web-2"]);
+    expect(listed.map((c) => c.Id)).toEqual(["cid-web-1", "cid-worker-1", "cid-web-2"]);
     expect(getCachedContainerId(socketPath, "demo", "web")).toBe("cid-web-1");
+    expect(getCachedContainerId(socketPath, "demo", "worker")).toBe("cid-worker-1");
 
     // 2. Warm inspect hits /containers/cid-web-1/json directly without calling /containers/json again.
     const inspected = await engine.inspectServiceContainer("demo", "web", reqOpts);
     expect(inspected?.Id).toBe("cid-web-1");
 
-    // 3. Warm logs hits /containers/cid-web-1/logs directly without calling /containers/json again.
-    const logs = await engine.getServiceLogs("demo", "web", { ...reqOpts, tailLines: 25, timestamps: true });
+    // 3. Warm logs on a single-replica service converts RFC3339 `since` to numeric unix seconds.
+    const logs = await engine.getServiceLogs("demo", "worker", {
+      ...reqOpts,
+      tailLines: 25,
+      timestamps: true,
+      since: "2020-01-01T00:00:00Z",
+    });
     expect(logs).toBe("boot\nready\n");
+    expect(observedLogsSince).toBe("1577836800");
+
+    // 4. Scaled service (2 replicas) returns null from getServiceLogs so ComposeClient falls back to CLI.
+    expect(await engine.getServiceLogs("demo", "web", reqOpts)).toBeNull();
 
     expect(requests).toEqual([
       "GET /containers/json",
       "GET /containers/cid-web-1/json",
-      "GET /containers/cid-web-1/logs",
+      "GET /containers/cid-worker-1/logs",
     ]);
 
-    // 4. Explicit cache invalidation clears cached ID so next inspect re-resolves via /containers/json.
+    // 5. Explicit cache invalidation clears cached ID so next inspect re-resolves via /containers/json.
     invalidateStackContainerCache("demo", ["web"]);
     expect(getCachedContainerId(socketPath, "demo", "web")).toBeUndefined();
     await engine.inspectServiceContainer("demo", "web", reqOpts);
     expect(requests).toEqual([
       "GET /containers/json",
       "GET /containers/cid-web-1/json",
-      "GET /containers/cid-web-1/logs",
+      "GET /containers/cid-worker-1/logs",
       "GET /containers/json",
       "GET /containers/cid-web-1/json",
     ]);

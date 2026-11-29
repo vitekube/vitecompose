@@ -85,6 +85,8 @@ export type DemuxedStreams = {
 type CachedContainerEntry = {
   id: string;
   tty?: boolean;
+  /** True when more than one non-oneoff container exists for this service (scaled service). */
+  multipleReplicas?: boolean;
 };
 
 const DEFAULT_UNIX_SOCKET = "/var/run/docker.sock";
@@ -279,13 +281,37 @@ export const decodeDockerLogs = (body: Buffer, contentType: string | undefined, 
   return body.toString("utf8");
 };
 
+const RFC3339_TIMESTAMP = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?)?$/;
+
 /**
- * Checks whether a `since` value can be passed directly to the Docker Engine logs API.
- * Relative Go durations (e.g. `10m`, `5s`) are only parsed by the Docker CLI, so callers fall back there.
+ * Converts a `since` option value into the numeric `seconds[.nanoseconds]` format accepted by the
+ * Docker Engine `/containers/<id>/logs` API. Returns `null` for relative Go durations (e.g. `5m`,
+ * `10s`) or unrecognized formats so callers fall back to `docker compose logs --since`.
  */
-export const isEngineSupportedSince = (since: string): boolean =>
-  /^\d+(\.\d+)?$/.test(since) ||
-  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(since);
+export const toEngineSinceParam = (since: string): string | null => {
+  const trimmed = since.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return trimmed;
+  }
+  const match = RFC3339_TIMESTAMP.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const [, datePart, timePart, rawFraction, rawTz] = match;
+  const tzPart = rawTz ? rawTz.replace(/^([+-]\d{2})(\d{2})$/, "$1:$2") : "";
+  // Normalize space separator to `T` and strip subseconds before Date.parse so nanosecond precision is preserved.
+  const baseIso = timePart ? `${datePart}T${timePart}${tzPart}` : `${datePart}T00:00:00Z`;
+  const baseMs = Date.parse(baseIso);
+  if (!Number.isFinite(baseMs) || baseMs < 0) {
+    return null;
+  }
+  const wholeSeconds = Math.floor(baseMs / 1000);
+  if (rawFraction) {
+    return `${wholeSeconds}.${rawFraction.slice(0, 9)}`;
+  }
+  return String(wholeSeconds);
+};
 
 // Per-stack container ID cache keyed by `${socketPath}\0${projectName}` -> Map<service, CachedContainerEntry>.
 // Shared across ComposeClient instances in the same process so per-test clients reuse resolved IDs and
@@ -338,9 +364,11 @@ const setCachedContainerEntry = (
 ): void => {
   const cache = getStackCache(socketPath, projectName);
   const existing = cache.get(service);
+  const sameContainer = existing?.id === entry.id;
   cache.set(service, {
     id: entry.id,
-    tty: entry.tty ?? (existing?.id === entry.id ? existing.tty : undefined),
+    tty: entry.tty ?? (sameContainer ? existing?.tty : undefined),
+    multipleReplicas: entry.multipleReplicas ?? (sameContainer ? existing?.multipleReplicas : undefined),
   });
 };
 
@@ -711,12 +739,22 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
     const sorted = sortProjectContainers(nonOneOff);
 
     // Populate the per-stack service -> containerId cache (keeping the primary replica per service).
+    const serviceCounts = new Map<string, number>();
+    for (const container of sorted) {
+      const service = container.Labels?.["com.docker.compose.service"];
+      if (service) {
+        serviceCounts.set(service, (serviceCounts.get(service) ?? 0) + 1);
+      }
+    }
     const seenServices = new Set<string>();
     for (const container of sorted) {
       const service = container.Labels?.["com.docker.compose.service"];
       if (service && !seenServices.has(service)) {
         seenServices.add(service);
-        setCachedContainerEntry(socketPath, projectName, service, { id: container.Id });
+        setCachedContainerEntry(socketPath, projectName, service, {
+          id: container.Id,
+          multipleReplicas: (serviceCounts.get(service) ?? 0) > 1,
+        });
       }
     }
 
@@ -817,7 +855,8 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
     projectName: string,
     service: string,
     containerId: string,
-    options: DockerLogsOptions
+    options: DockerLogsOptions,
+    engineSince: string | undefined
   ): Promise<string> => {
     const params = new URLSearchParams({
       stdout: "1",
@@ -825,8 +864,8 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
       tail: options.tailLines !== undefined ? String(options.tailLines) : "all",
       timestamps: options.timestamps ? "1" : "0",
     });
-    if (options.since) {
-      params.set("since", options.since);
+    if (engineSince) {
+      params.set("since", engineSince);
     }
     const path = `/containers/${encodeURIComponent(containerId)}/logs?${params.toString()}`;
     const response = await dockerHttpRequest(socketPath, "GET", path, options);
@@ -838,13 +877,27 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
   };
 
   const getServiceLogs: DockerEngineClient["getServiceLogs"] = async (projectName, service, options) => {
+    let engineSince: string | undefined;
+    if (options.since !== undefined) {
+      const converted = toEngineSinceParam(options.since);
+      if (converted === null) {
+        return null;
+      }
+      engineSince = converted;
+    }
+
     const resolved = await resolveServiceContainerId(projectName, service, options);
     if (!resolved) {
       return null;
     }
 
+    // Scaled services have multiple containers; fall back to `docker compose logs` to merge all replicas.
+    if (stackContainerCaches.get(stackCacheKey(socketPath, projectName))?.get(service)?.multipleReplicas) {
+      return null;
+    }
+
     try {
-      return await fetchLogsById(projectName, service, resolved.id, options);
+      return await fetchLogsById(projectName, service, resolved.id, options, engineSince);
     } catch (error) {
       if (error instanceof DockerHttpError && error.statusCode === 404) {
         evictCachedContainer(socketPath, projectName, service);
@@ -855,8 +908,11 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
         if (!refreshed) {
           return null;
         }
+        if (stackContainerCaches.get(stackCacheKey(socketPath, projectName))?.get(service)?.multipleReplicas) {
+          return null;
+        }
         try {
-          return await fetchLogsById(projectName, service, refreshed.id, options);
+          return await fetchLogsById(projectName, service, refreshed.id, options, engineSince);
         } catch (retryError) {
           if (retryError instanceof DockerHttpError && retryError.statusCode === 404) {
             evictCachedContainer(socketPath, projectName, service);
@@ -916,6 +972,9 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
       const created = await createExec(resolved.id);
       execId = created.Id;
     } catch (error) {
+      if (error instanceof DockerHttpError && error.statusCode === 400) {
+        return null;
+      }
       if (error instanceof DockerHttpError && (error.statusCode === 404 || error.statusCode === 409)) {
         evictCachedContainer(socketPath, projectName, service);
         if (!resolved.fromCache) {
@@ -931,9 +990,11 @@ export const createDockerEngineClient = (socketPath: string): DockerEngineClient
         } catch (retryError) {
           if (
             retryError instanceof DockerHttpError &&
-            (retryError.statusCode === 404 || retryError.statusCode === 409)
+            (retryError.statusCode === 400 || retryError.statusCode === 404 || retryError.statusCode === 409)
           ) {
-            evictCachedContainer(socketPath, projectName, service);
+            if (retryError.statusCode !== 400) {
+              evictCachedContainer(socketPath, projectName, service);
+            }
             return null;
           }
           throw retryError;

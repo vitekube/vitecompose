@@ -85,6 +85,10 @@ describe("exec, run, logs and exit waits", () => {
 
     expect(text).toContain("worker-booted");
     expect(text).toContain("worker-ready");
+
+    // RFC3339 `since` must be accepted on the Engine fast path (converted to unix seconds).
+    const sinceLogs = await compose.logs("worker", { since: "2020-01-01T00:00:00Z" });
+    expect(sinceLogs).toContain("worker-booted");
   });
 
   test("run executes a one-off profiled service and waitForExit observes exited containers", async ({ compose }) => {

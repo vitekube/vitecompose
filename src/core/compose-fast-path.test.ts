@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { clearAllStackContainerCaches } from "./docker-engine.ts";
+import { clearAllStackContainerCaches, DockerHttpError } from "./docker-engine.ts";
 import type { RunResult } from "./process.ts";
 
 const runMock = vi.fn<(...args: unknown[]) => Promise<RunResult>>();
@@ -53,7 +53,9 @@ const startMockEngine = async (options: {
     exitCode?: number;
     hostPort?: number;
     logs?: string;
+    failExecInspectStatus?: number;
   }>;
+  onLogsQuery?: (params: URLSearchParams) => void;
 }) => {
   const dir = await mkdtemp(join(tmpdir(), "vc-fast-"));
   cleanupDirs.push(dir);
@@ -112,6 +114,7 @@ const startMockEngine = async (options: {
         return;
       }
       if (url.pathname === `/containers/${c.id}/logs`) {
+        options.onLogsQuery?.(url.searchParams);
         res.writeHead(200, { "Content-Type": "application/vnd.docker.multiplexed-stream" });
         res.end(encodeFrame(1, c.logs ?? ""));
         return;
@@ -127,6 +130,11 @@ const startMockEngine = async (options: {
         return;
       }
       if (req.method === "GET" && url.pathname === `/exec/exec-${c.id}/json`) {
+        if (c.failExecInspectStatus) {
+          res.writeHead(c.failExecInspectStatus, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "daemon error after exec started" }));
+          return;
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ Running: false, ExitCode: 0 }));
         return;
@@ -355,5 +363,43 @@ describe("ComposeClient CLI fallback", () => {
 
     expect(runCheckedMock).toHaveBeenCalledTimes(3);
     expect(runMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("converts RFC3339 logs since to numeric unix seconds on the fast path and falls back to CLI for scaled services", async () => {
+    let capturedSince: string | null = null;
+    const { socketPath } = await startMockEngine({
+      getContainers: () => [
+        { id: "cid-web", service: "web", state: "running", logs: "web-log\n" },
+        { id: "cid-worker-1", service: "worker", state: "running", logs: "w1\n" },
+        { id: "cid-worker-2", service: "worker", state: "running", logs: "w2\n" },
+      ],
+      onLogsQuery: (params) => {
+        capturedSince = params.get("since");
+      },
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    runCheckedMock.mockResolvedValueOnce(okResult("w1\nw2\n"));
+
+    const compose = createComposeClient(target);
+
+    // Single-replica RFC3339 since stays on fast path and sends numeric seconds to Engine API.
+    expect(await compose.logs("web", { since: "2020-01-01T00:00:00Z" })).toBe("web-log\n");
+    expect(capturedSince).toBe("1577836800");
+    expect(runCheckedMock).not.toHaveBeenCalled();
+
+    // Scaled service falls back to docker compose logs so all replicas are merged.
+    expect(await compose.logs("worker")).toBe("w1\nw2\n");
+    expect(runCheckedMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not re-run exec via CLI when an HTTP error happens after the command already started", async () => {
+    const { socketPath } = await startMockEngine({
+      getContainers: () => [{ id: "cid-web", service: "web", state: "running", failExecInspectStatus: 500 }],
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+
+    const compose = createComposeClient(target);
+    await expect(compose.exec("web", ["non-idempotent-cmd"])).rejects.toBeInstanceOf(DockerHttpError);
+    expect(runMock).not.toHaveBeenCalled();
   });
 });

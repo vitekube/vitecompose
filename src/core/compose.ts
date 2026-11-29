@@ -1,8 +1,6 @@
 import {
   createDockerEngineClient,
-  DockerHttpError,
   invalidateStackContainerCache,
-  isEngineSupportedSince,
   isSocketUnavailableError,
   resolveDockerSocketPath,
   type DockerContainerInspectRecord,
@@ -617,7 +615,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
   };
 
   const logs: ComposeClient["logs"] = async (service, logsOptions = {}) => {
-    if (engine && (!logsOptions.since || isEngineSupportedSince(logsOptions.since))) {
+    if (engine) {
       try {
         const text = await engine.getServiceLogs(target.projectName, service, {
           tailLines: logsOptions.tailLines,
@@ -849,7 +847,9 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
           if (error instanceof CommandCanceledError || error instanceof CommandTimeoutError) {
             throw error;
           }
-          if (!isSocketUnavailableError(error) && !(error instanceof DockerHttpError)) {
+          // Only fall back to CLI on transport unavailability; pre-start HTTP 400/404/409 already
+          // return `null` from `execInService`, while post-start errors must not re-run the command.
+          if (!isSocketUnavailableError(error)) {
             throw error;
           }
         }
