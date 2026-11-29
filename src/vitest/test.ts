@@ -1,11 +1,13 @@
-import { expect, inject, test as base } from "vitest";
+import { expect, inject, test as base, type ProvidedContext } from "vitest";
 
 import { createComposeClient, type ComposeTarget } from "../core/compose.ts";
 import { createScope } from "../core/scope.ts";
+import { poolMemberIndex } from "../stack/pool.ts";
 import { createStackStateStore } from "../stack/state.ts";
 import { createEvidence } from "./evidence.ts";
 import { toBeContainerHealthy, toBeContainerRunning, toHaveContainerState, toHaveExitedWith } from "./matchers.ts";
 import "./matcher-types.ts";
+import type { ProvidedPoolMember } from "./provided.ts";
 import "./provided.ts";
 
 expect.extend({
@@ -22,20 +24,37 @@ const missingSetupError = () =>
       "If it is already there, check that Vitest loaded that config: run it from the config's directory or pass `--config`."
   );
 
-const stackTarget = (): ComposeTarget => {
+type WorkerStack = { target: ComposeTarget; stateDir: string; provided?: Record<string, unknown> };
+
+/** The stack this worker uses: the single stack, or the pool member matching Vitest's `VITEST_POOL_ID`. */
+const workerStack = (): WorkerStack => {
+  const pool = inject("vitecomposePool") as ProvidedPoolMember[] | undefined;
+  if (pool && pool.length > 0) {
+    return pool[poolMemberIndex(process.env.VITEST_POOL_ID, pool.length)]!;
+  }
   const target = inject("vitecomposeTarget") as ComposeTarget | undefined;
-  if (!target) {
+  const stateDir = inject("vitecomposeStateDir") as string | undefined;
+  if (!target || !stateDir) {
     throw missingSetupError();
   }
-  return target;
+  return { target, stateDir };
 };
 
-const stateStore = () => {
-  const stateDir = inject("vitecomposeStateDir") as string | undefined;
-  if (!stateDir) {
-    throw missingSetupError();
+const stackTarget = (): ComposeTarget => workerStack().target;
+
+const stateStore = () => createStackStateStore(workerStack().stateDir);
+
+/**
+ * Reads a value the setup hook passed to `provide`, for the Compose stack this worker uses.
+ * With a pool, each stack has its own values. With a single stack, this is the same as Vitest's `inject`.
+ */
+// oxlint-disable-next-line typescript/no-redundant-type-constituents -- matches Vitest's own `inject`.
+export const injectStack = <K extends keyof ProvidedContext & string>(key: K): ProvidedContext[K] => {
+  const pool = inject("vitecomposePool") as ProvidedPoolMember[] | undefined;
+  if (pool && pool.length > 0) {
+    return workerStack().provided?.[key] as ProvidedContext[K];
   }
-  return createStackStateStore(stateDir);
+  return inject(key);
 };
 
 export const test = base
@@ -75,7 +94,7 @@ export const test = base
 // Without globalSetup there is no state or stack to report on. Registering the hook anyway would initialize
 // `evidence` (and so `fileCompose`) a second time per failed test, repeating the setup error.
 // Provided values are fixed for the whole run, so checking them once at import is enough.
-if (inject("vitecomposeStateDir") && inject("vitecomposeTarget")) {
+if ((inject("vitecomposeStateDir") && inject("vitecomposeTarget")) || inject("vitecomposePool")?.length) {
   test.afterEach(async ({ task, evidence }) => {
     if (task.result?.state === "fail") {
       await stateStore()
@@ -83,7 +102,9 @@ if (inject("vitecomposeStateDir") && inject("vitecomposeTarget")) {
         .catch(() => {});
       const output = await evidence.capture();
       if (output) {
-        console.error(output);
+        // With a pool, the stack's name says which one to inspect, or which one VITECOMPOSE_KEEP_ON_FAILURE kept.
+        const header = inject("vitecomposePool")?.length ? `--- stack ${stackTarget().projectName}\n` : "";
+        console.error(`${header}${output}`);
       }
     }
   });
