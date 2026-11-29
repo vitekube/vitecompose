@@ -379,12 +379,8 @@ export const defineComposeGlobalSetup =
     };
 
     try {
-      // In order, one at a time: two runs that want the same pool then queue on the first member,
-      // instead of each holding part of the pool and waiting on the other.
-      for (const member of members) {
-        await claimMember(member);
-      }
-
+      // Started before claiming, so each lock is renewed from the moment it is taken, even while later
+      // members wait for their locks or replace leftover stacks.
       heartbeat = setInterval(() => {
         for (const member of members.filter((candidate) => candidate.lockHeld)) {
           member.store.renewLock(holder, Date.now() + LOCK_TTL_MS).catch((error: unknown) => {
@@ -393,6 +389,12 @@ export const defineComposeGlobalSetup =
         }
       }, HEARTBEAT_MS);
       heartbeat.unref();
+
+      // In order, one at a time: two runs that want the same pool then queue on the first member,
+      // instead of each holding part of the pool and waiting on the other.
+      for (const member of members) {
+        await claimMember(member);
+      }
 
       project.provide("vitecomposeRoot", vitestRoot);
 

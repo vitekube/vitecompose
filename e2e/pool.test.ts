@@ -1,6 +1,9 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect } from "vitest";
 
 import { run, runChecked } from "../src/core/index.ts";
@@ -139,6 +142,50 @@ describe("stack pools", () => {
     expect(next.combined).toContain(`replacing Compose stack ${kept}`);
     for (const name of memberNames(project)) {
       expect(await listProjectContainers(name)).toEqual([]);
+    }
+  });
+
+  test("an interrupted run removes every fresh member in the background", async ({ scope }) => {
+    const project = "vitecompose-e2e-pool-signal";
+    scope.defer(() => cleanUp(project));
+    const reportDir = await mkdtemp(join(tmpdir(), "vitecompose-pool-report-"));
+    scope.defer(() => rm(reportDir, { recursive: true, force: true }));
+
+    // Only one file runs, so it waits at the fixture's barrier until the run is interrupted.
+    const child = spawn(vitestBin, ["run", "--config", "vitest.config.ts", "a.spec.ts"], {
+      cwd: poolFixtureDir,
+      env: { ...process.env, VITECOMPOSE_PROJECT: project, POOL_REPORT_DIR: reportDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const exited = once(child, "exit");
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    scope.defer(() => {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    });
+
+    const readyDeadline = Date.now() + 120_000;
+    while (!memberNames(project).every((name) => output.includes(`stack ${name} ready`))) {
+      if (Date.now() > readyDeadline || child.exitCode !== null) throw new Error(`pool never became ready:\n${output}`);
+      await delay(200);
+    }
+    for (const name of memberNames(project)) {
+      expect(await listProjectContainers(name)).not.toEqual([]);
+    }
+
+    child.kill("SIGINT");
+    await exited;
+    for (const name of memberNames(project)) {
+      expect(output).toContain(`interrupted, tearing down Compose stack ${name} in the background`);
+    }
+
+    const goneDeadline = Date.now() + 60_000;
+    for (const name of memberNames(project)) {
+      while ((await listProjectContainers(name)).length > 0 || (await exists(join(tmpdir(), "vitecompose", name)))) {
+        if (Date.now() > goneDeadline) throw new Error(`${name} was not removed after the interrupt`);
+        await delay(500);
+      }
     }
   });
 });
