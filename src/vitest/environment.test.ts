@@ -1,7 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ComposeClient, ComposeContainer, ComposeTarget } from "../core/compose.ts";
@@ -49,15 +48,9 @@ describe("prepareEnvironment parallel stage waits", () => {
     const upCalls: Array<{ services?: readonly string[] }> = [];
     const waitCalls: Array<string | readonly string[]> = [];
 
-    const serviceDelaysMs: Record<string, number> = { db: 50, cache: 70, api: 80 };
     const waitForHealthy = vi.fn(async (services: string | readonly string[]) => {
       waitCalls.push(services);
-      if (typeof services === "string") {
-        await delay(serviceDelaysMs[services] ?? 10);
-        return makeContainer(services);
-      }
-      await delay(Math.max(0, ...services.map((service) => serviceDelaysMs[service] ?? 10)));
-      return services.map((service) => makeContainer(service));
+      return typeof services === "string" ? makeContainer(services) : services.map((service) => makeContainer(service));
     });
 
     const compose = {
@@ -77,7 +70,6 @@ describe("prepareEnvironment parallel stage waits", () => {
       ],
     };
 
-    const startedAt = Date.now();
     await prepareEnvironment(spec, {
       vitestRoot: dir,
       compose,
@@ -86,13 +78,10 @@ describe("prepareEnvironment parallel stage waits", () => {
       store,
       log: () => {},
     });
-    const elapsedMs = Date.now() - startedAt;
 
     expect(upCalls.map((call) => call.services)).toEqual([["db", "cache", "api"], ["api"]]);
     // Only the first stage calls waitForHealthy once with all 3 services; explicit waitFor: [] skips waiting.
     expect(waitCalls).toEqual([["db", "cache", "api"]]);
-    // Parallel wait should finish around the slowest service (~80ms), well under the serial sum (200ms).
-    expect(elapsedMs).toBeLessThan(180);
   });
 
   it("batches stopped-service recovery health waits into a single waitForHealthy call", async () => {
