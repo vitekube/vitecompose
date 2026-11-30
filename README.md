@@ -317,6 +317,45 @@ test("talks to its own API", async ({ compose }) => {
 - **Failures.** Evidence printed for a failed test starts with `--- stack <name>`. `VITECOMPOSE_KEEP_ON_FAILURE=1` keeps only the stacks where a test failed and removes the rest. On Ctrl-C, every fresh stack is removed in the background.
 - **Cost.** Every member is a full copy of the stack: N times the containers, memory and startup work (images are built once and shared). Start small (2–4) on laptops. On CI, size it to the runner's memory, or set it per environment with `VITECOMPOSE_POOL=2`, which overrides `stack.pool`. Shrinking the pool leaves the higher-numbered reused stacks behind; remove them with `docker compose -p my-app-tests-w4 down -v`.
 
+## Profiling slow tests
+
+Profiling is off by default (no output changes and no timing overhead). Turn it on for a single run with `VITECOMPOSE_PROFILE=1`:
+
+```sh
+VITECOMPOSE_PROFILE=1 npx vitest run
+```
+
+Or enable it permanently in `vitest.config.ts` via `ComposeReporter`:
+
+```ts
+import { ComposeReporter } from "vitecompose/node";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: {
+    reporters: [new ComposeReporter({ profile: true })],
+  },
+});
+```
+
+Set `VITECOMPOSE_PROFILE=0` to temporarily turn it off when enabled in config.
+
+When profiling is on, `ComposeReporter` appends a compact breakdown next to each test showing fixture `setup`, test `body`, and fixture `teardown` durations alongside grouped `compose.*` operation totals (`waitFor`, `exec`, `lifecycle`, `run`, `logs`, `inspect`), and prints a summary of the slowest tests and `waitFor` waits across all workers (including `stack.pool > 1`) at the end of the run:
+
+```text
+ ✓ lifecycle.test.ts (2 tests) 13.5s
+   ✓ stopTemporarily restores a healthy web container 12.4s  (setup 1.2s · body 10.9s · teardown 300ms · waitFor 6.8s [2x] · exec 1.9s [11x] · lifecycle 1.4s [2x])
+
+Profile Summary (2 tests)
+  Phases      setup 1.4s · body 11.7s · teardown 350ms
+  Operations  waitFor 6.8s [2x] · exec 1.9s [11x] · lifecycle 1.4s [2x]
+  Slowest tests
+     12.4s  lifecycle.test.ts > stopTemporarily restores a healthy web container  (setup 1.2s · body 10.9s · teardown 300ms · waitFor 6.8s [2x] · exec 1.9s [11x] · lifecycle 1.4s [2x])
+  Slowest waits
+      4.2s  service "web" to become healthy  [lifecycle.test.ts > stopTemporarily restores a healthy web container (body)]
+      2.6s  HTTP ready at http://127.0.0.1:54321/  [lifecycle.test.ts > stopTemporarily restores a healthy web container (setup)]
+```
+
 ## Commands
 
 | Command                                        | What it does                                                |
@@ -327,6 +366,7 @@ test("talks to its own API", async ({ compose }) => {
 | `VITECOMPOSE_PROJECT=wt-1 npx vitest run`      | Run against an isolated Compose project (e.g. per worktree) |
 | `VITECOMPOSE_KEEP_ON_FAILURE=1 npx vitest run` | Keep a fresh stack running after a failure for inspection   |
 | `VITECOMPOSE_POOL=2 npx vitest run`            | Override `stack.pool`, the number of parallel stacks        |
+| `VITECOMPOSE_PROFILE=1 npx vitest run`         | Print per-test phase/operation timings and slowest waits    |
 
 To remove a reused stack: `docker compose -p my-app-tests down -v`.
 

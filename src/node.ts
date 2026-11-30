@@ -7,5 +7,5 @@ export {
   type ManagedStackOptions,
 } from "./vitest/global-setup.ts";
 export type { EnvironmentSpec, ImageSpec, StageContext, StageSpec } from "./vitest/environment.ts";
-export { ComposeReporter } from "./vitest/compose-reporter.ts";
+export { ComposeReporter, type ComposeReporterOptions } from "./vitest/compose-reporter.ts";
 export { RequireMatchingTests } from "./vitest/require-matching-tests.ts";
