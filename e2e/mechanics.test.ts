@@ -30,6 +30,15 @@ describe("global setup and ports", () => {
     // Services without a Docker HEALTHCHECK still count as healthy once running.
     expect(worker).toBeContainerHealthy();
   });
+
+  test("waitForHealthy accepts a list of services and waits for them together", async ({ compose }) => {
+    const [web, worker] = await compose.waitForHealthy(["web", "worker"]);
+
+    expect(web).toBeContainerHealthy();
+    expect(worker).toBeContainerHealthy();
+    expect(web.service).toBe("web");
+    expect(worker.service).toBe("worker");
+  });
 });
 
 describe("exec, run, logs and exit waits", () => {

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAllStackContainerCaches, DockerHttpError } from "./docker-engine.ts";
 import type { RunResult } from "./process.ts";
 import { createTestProfiler } from "./profile.ts";
+import { WaitTimeoutError } from "./wait.ts";
 
 const runMock = vi.fn<(...args: unknown[]) => Promise<RunResult>>();
 const runCheckedMock = vi.fn<(...args: unknown[]) => Promise<RunResult>>();
@@ -455,5 +456,199 @@ describe("ComposeClient CLI fallback", () => {
     expect(cliReport.operations.exec?.count).toBe(1);
     expect(cliReport.operations.logs?.count).toBe(1);
     expect(cliReport.operations.lifecycle?.count).toBe(1);
+  });
+});
+
+describe("ComposeClient multi-service waitForHealthy", () => {
+  it("batches multiple services into one Engine socket lookup per poll and records one profiled wait", async () => {
+    let polls = 0;
+    const { socketPath, requests } = await startMockEngine({
+      getContainers: () => {
+        polls += 1;
+        return [
+          { id: "cid-db", service: "db", state: "running", health: polls >= 2 ? "healthy" : "starting" },
+          { id: "cid-cache", service: "cache", state: "running" },
+          { id: "cid-api", service: "api", state: "running", health: polls >= 3 ? "healthy" : "starting" },
+        ];
+      },
+    });
+
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    const profiler = createTestProfiler();
+    profiler.startBody();
+    const compose = createComposeClient(target, { profiler });
+
+    const containers = await compose.waitForHealthy(["db", "cache", "api", "db"], { intervalMs: 5, timeoutMs: 2_000 });
+    profiler.finish();
+
+    expect(containers.map((c) => c.service)).toEqual(["db", "cache", "api", "db"]);
+    expect(containers.map((c) => c.id)).toEqual(["cid-db", "cid-cache", "cid-api", "cid-db"]);
+
+    // Exactly 1 GET /containers/json per poll tick (3 ticks total), zero per-container inspects or CLI calls.
+    expect(polls).toBe(3);
+    expect(requests).toEqual(["GET /containers/json", "GET /containers/json", "GET /containers/json"]);
+    expect(runCheckedMock).not.toHaveBeenCalled();
+
+    const report = profiler.toReport();
+    expect(report.operations.waitFor?.count).toBe(1);
+    expect(report.operations.inspect).toBeUndefined();
+    expect(report.waits.map((w) => w.describe)).toEqual(['services "db", "cache", "api" to become healthy']);
+  });
+
+  it("batches multiple services into one docker compose ps call per poll on CLI fallback", async () => {
+    process.env.DOCKER_HOST = "tcp://127.0.0.1:2375";
+    runCheckedMock
+      .mockResolvedValueOnce(
+        okResult(
+          [
+            JSON.stringify({
+              ID: "cli-db",
+              Name: "demo-db-1",
+              Service: "db",
+              State: "running",
+              Status: "Up 1s (healthy)",
+              Health: "healthy",
+            }),
+            JSON.stringify({
+              ID: "cli-api",
+              Name: "demo-api-1",
+              Service: "api",
+              State: "running",
+              Status: "Up 1s (health: starting)",
+              Health: "starting",
+            }),
+          ].join("\n")
+        )
+      )
+      .mockResolvedValueOnce(
+        okResult(
+          [
+            JSON.stringify({
+              ID: "cli-db",
+              Name: "demo-db-1",
+              Service: "db",
+              State: "running",
+              Status: "Up 2s (healthy)",
+              Health: "healthy",
+            }),
+            JSON.stringify({
+              ID: "cli-api",
+              Name: "demo-api-1",
+              Service: "api",
+              State: "running",
+              Status: "Up 2s (healthy)",
+              Health: "healthy",
+            }),
+          ].join("\n")
+        )
+      );
+
+    const compose = createComposeClient(target);
+    const [db, api] = await compose.waitForHealthy(["db", "api"], { intervalMs: 5, timeoutMs: 2_000 });
+
+    expect(db).toMatchObject({ id: "cli-db", service: "db", health: "healthy" });
+    expect(api).toMatchObject({ id: "cli-api", service: "api", health: "healthy" });
+    expect(runCheckedMock).toHaveBeenCalledTimes(2);
+    expect(runCheckedMock.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining(["ps", "--format", "json", "--all", "db", "api"])
+    );
+  });
+
+  it("fails immediately when any service becomes unhealthy or exits even if others are still starting", async () => {
+    const { socketPath, requests } = await startMockEngine({
+      getContainers: () => [
+        { id: "cid-db", service: "db", state: "running", health: "starting" },
+        { id: "cid-api", service: "api", state: "running", health: "unhealthy" },
+      ],
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    const compose = createComposeClient(target);
+
+    await expect(compose.waitForHealthy(["db", "api"], { intervalMs: 5, timeoutMs: 2_000 })).rejects.toThrow(
+      /Service "api" became unhealthy/
+    );
+    expect(requests).toEqual(["GET /containers/json"]);
+  });
+
+  it("fails immediately when a service exits while another is still starting", async () => {
+    const { socketPath } = await startMockEngine({
+      getContainers: () => [
+        { id: "cid-db", service: "db", state: "running", health: "starting" },
+        { id: "cid-worker", service: "worker", state: "exited", exitCode: 137 },
+      ],
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    const compose = createComposeClient(target);
+
+    await expect(compose.waitForHealthy(["db", "worker"], { intervalMs: 5, timeoutMs: 2_000 })).rejects.toThrow(
+      /Service "worker" terminated while waiting for health \(state=exited, exitCode=137/
+    );
+  });
+
+  it("reports only non-healthy services and their last states on WaitTimeoutError", async () => {
+    const { socketPath } = await startMockEngine({
+      getContainers: () => [
+        { id: "cid-db", service: "db", state: "running", health: "healthy" },
+        { id: "cid-cache", service: "cache", state: "running", health: "starting" },
+      ],
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    const compose = createComposeClient(target);
+
+    let caught: unknown;
+    try {
+      await compose.waitForHealthy(["db", "cache", "api"], { intervalMs: 5, timeoutMs: 25 });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(WaitTimeoutError);
+    const timeoutError = caught as WaitTimeoutError;
+    expect(timeoutError.lastState).toEqual({
+      cache: {
+        name: "demo-cache-1",
+        service: "cache",
+        state: "running",
+        status: "Up 5s (health: starting)",
+        health: "starting",
+      },
+      api: null,
+    });
+    expect(timeoutError.message).toContain('"cache"');
+    expect(timeoutError.message).toContain('"api":null');
+    expect(Object.keys(timeoutError.lastState as Record<string, unknown>)).toEqual(["cache", "api"]);
+  });
+
+  it("handles empty and single-element arrays cleanly and starts fast with default backoff", async () => {
+    let healthyAt = 0;
+    const { socketPath, requests } = await startMockEngine({
+      getContainers: () => [
+        {
+          id: "cid-web",
+          service: "web",
+          state: "running",
+          health: Date.now() >= healthyAt ? "healthy" : "starting",
+        },
+      ],
+    });
+    process.env.DOCKER_HOST = `unix://${socketPath}`;
+    const compose = createComposeClient(target);
+
+    // Empty array returns immediately without touching Docker.
+    expect(await compose.waitForHealthy([])).toEqual([]);
+    expect(requests).toEqual([]);
+
+    // Warm cache, then single-element array uses cached-ID inspect rather than listing /containers/json.
+    await compose.ps();
+    requests.length = 0;
+    const startedAt = Date.now();
+    healthyAt = startedAt + 80;
+    const [web] = await compose.waitForHealthy(["web"], { timeoutMs: 2_000 });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(web).toMatchObject({ id: "cid-web", service: "web", health: "healthy" });
+    expect(requests.every((r) => r === "GET /containers/cid-web/json")).toBe(true);
+    // Default backoff starts at 100ms instead of the old 500ms flat interval.
+    expect(elapsedMs).toBeLessThan(350);
   });
 });

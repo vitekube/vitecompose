@@ -1,11 +1,66 @@
-import { setTimeout as delay } from "node:timers/promises";
-
 import { getActiveProfiler } from "./profile.ts";
+
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
+export type WaitBackoff = {
+  /** Delay in milliseconds before the first retry. */
+  initial: number;
+  /** Maximum delay in milliseconds between retries. */
+  max: number;
+  /** Multiplier applied after each retry. Defaults to `2`. */
+  factor?: number;
+};
+
+export type WaitInterval = number | WaitBackoff;
 
 export type WaitOptions = {
   timeoutMs: number;
-  intervalMs?: number;
+  intervalMs?: WaitInterval;
   signal?: AbortSignal;
+};
+
+const DEFAULT_WAIT_INTERVAL: WaitBackoff = { initial: 100, max: 1_000, factor: 2 };
+
+export const createDelaySchedule = (interval: WaitInterval): (() => number) => {
+  if (typeof interval === "number") {
+    if (!Number.isFinite(interval) || interval <= 0) {
+      throw new RangeError(`waitFor intervalMs must be a positive finite number, got ${interval}`);
+    }
+    return () => interval;
+  }
+
+  const { initial, max, factor = 2 } = interval;
+  if (!Number.isFinite(initial) || initial <= 0) {
+    throw new RangeError(`waitFor intervalMs.initial must be a positive finite number, got ${initial}`);
+  }
+  if (!Number.isFinite(max) || max < initial) {
+    throw new RangeError(`waitFor intervalMs.max (${max}) must be a finite number >= initial (${initial})`);
+  }
+  if (!Number.isFinite(factor) || factor < 1) {
+    throw new RangeError(`waitFor intervalMs.factor must be a finite number >= 1, got ${factor}`);
+  }
+
+  let current = initial;
+  return () => {
+    const delayMs = current;
+    current = Math.min(max, current * factor);
+    return delayMs;
+  };
 };
 
 export class WaitTimeoutError extends Error {
@@ -33,8 +88,8 @@ const waitForLoop = async <T>(
   predicate: (value: T) => boolean,
   options: WaitForOptions<T>
 ): Promise<T> => {
+  const nextDelay = createDelaySchedule(options.intervalMs ?? DEFAULT_WAIT_INTERVAL);
   const deadline = Date.now() + options.timeoutMs;
-  const intervalMs = options.intervalMs ?? 1_000;
 
   while (true) {
     options.signal?.throwIfAborted();
@@ -42,10 +97,13 @@ const waitForLoop = async <T>(
     if (predicate(value)) {
       return value;
     }
-    if (Date.now() + intervalMs > deadline) {
+    options.signal?.throwIfAborted();
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
       throw new WaitTimeoutError(options.describe, options.timeoutMs, options.summarize?.(value));
     }
-    await delay(intervalMs, undefined, { signal: options.signal });
+    const sleepMs = Math.min(nextDelay(), remainingMs);
+    await sleep(sleepMs, options.signal);
   }
 };
 

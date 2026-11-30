@@ -8,7 +8,7 @@ import {
 } from "./docker-engine.ts";
 import { CommandCanceledError, CommandTimeoutError, run, runChecked, type RunResult } from "./process.ts";
 import { runWithProfiler, type ProfileOperationGroup, type TestProfiler } from "./profile.ts";
-import { waitFor, type WaitOptions } from "./wait.ts";
+import { waitFor, type WaitBackoff, type WaitOptions } from "./wait.ts";
 
 export type ComposeTarget = {
   projectName: string;
@@ -163,7 +163,14 @@ export type ComposeClient = {
   pause: (services: string | readonly string[], options?: { timeoutMs?: number }) => Promise<void>;
   unpause: (services: string | readonly string[], options?: { timeoutMs?: number }) => Promise<void>;
   waitForRunning: (service: string, options?: Partial<WaitOptions>) => Promise<ComposeContainer>;
-  waitForHealthy: (service: string, options?: Partial<WaitOptions>) => Promise<ComposeContainer>;
+  waitForHealthy: {
+    (service: string, options?: Partial<WaitOptions>): Promise<ComposeContainer>;
+    (services: readonly string[], options?: Partial<WaitOptions>): Promise<ComposeContainer[]>;
+    (
+      services: string | readonly string[],
+      options?: Partial<WaitOptions>
+    ): Promise<ComposeContainer | ComposeContainer[]>;
+  };
   waitForStopped: (service: string, options?: Partial<WaitOptions>) => Promise<ComposeContainer | null>;
   waitForExit: (service: string, options?: Partial<WaitOptions>) => Promise<ComposeContainer>;
   waitForLogs: (
@@ -187,6 +194,8 @@ export type ComposeClient = {
 const DEFAULT_CMD_TIMEOUT_MS = 60_000;
 const DEFAULT_UP_TIMEOUT_MS = 180_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
+const DEFAULT_WAIT_BACKOFF: WaitBackoff = { initial: 100, max: 500 };
+const DEFAULT_STOP_WAIT_BACKOFF: WaitBackoff = { initial: 50, max: 250 };
 
 const KNOWN_STATES = new Set<ContainerStateName>([
   "created",
@@ -416,6 +425,23 @@ const toServiceList = (services: string | readonly string[]): string[] =>
 const matchesPattern = (text: string, pattern: string | RegExp): boolean =>
   typeof pattern === "string" ? text.includes(pattern) : pattern.test(text);
 
+const terminalHealthError = (service: string, current: ComposeContainer | null): string | null => {
+  if (!current) return null;
+  if (current.state === "exited" || current.state === "dead") {
+    return `Service "${service}" terminated while waiting for health (state=${current.state}, exitCode=${current.exitCode}, status=${current.status})`;
+  }
+  if (current.health === "unhealthy") {
+    return `Service "${service}" became unhealthy (status=${current.status})`;
+  }
+  return null;
+};
+
+const isContainerHealthy = (current: ComposeContainer | null): boolean => {
+  if (!current || current.state !== "running") return false;
+  // Services without a Docker HEALTHCHECK report empty or "none" health; running counts as ready.
+  return current.health === "healthy" || current.health === "" || current.health === "none";
+};
+
 export const createComposeClient = (target: ComposeTarget, options: ComposeClientOptions = {}): ComposeClient => {
   const rootDir = options.rootDir ?? target.cwd;
   const socketPath = resolveDockerSocketPath();
@@ -576,7 +602,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
         },
         {
           timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-          intervalMs: waitOptions.intervalMs ?? 500,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_WAIT_BACKOFF,
           signal: waitOptions.signal ?? options.signal,
           describe: `service "${service}" to be running`,
           summarize: summarizeContainer,
@@ -586,35 +612,118 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
     return container!;
   };
 
-  const waitForHealthy: ComposeClient["waitForHealthy"] = async (service, waitOptions = {}) => {
+  const waitForSingleHealthy = async (
+    service: string,
+    waitOptions: Partial<WaitOptions>,
+    summarize: (container: ComposeContainer | null) => unknown
+  ): Promise<ComposeContainer> => {
     const container = await withClientProfiler(() =>
       waitFor(
         () => inspectRaw(service),
         (current) => {
-          if (!current) return false;
-          if (current.state === "exited" || current.state === "dead") {
-            throw new Error(
-              `Service "${service}" terminated while waiting for health (state=${current.state}, exitCode=${current.exitCode}, status=${current.status})`
-            );
+          const failure = terminalHealthError(service, current);
+          if (failure) {
+            throw new Error(failure);
           }
-          if (current.health === "unhealthy") {
-            throw new Error(`Service "${service}" became unhealthy (status=${current.status})`);
-          }
-          if (current.state !== "running") return false;
-          // Services without a Docker HEALTHCHECK report empty or "none" health; running counts as ready.
-          return current.health === "healthy" || current.health === "" || current.health === "none";
+          return isContainerHealthy(current);
         },
         {
           timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-          intervalMs: waitOptions.intervalMs ?? 500,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_WAIT_BACKOFF,
           signal: waitOptions.signal ?? options.signal,
           describe: `service "${service}" to become healthy`,
-          summarize: summarizeContainer,
+          summarize,
         }
       )
     );
     return container!;
   };
+
+  async function waitForHealthy(service: string, waitOptions?: Partial<WaitOptions>): Promise<ComposeContainer>;
+  async function waitForHealthy(
+    services: readonly string[],
+    waitOptions?: Partial<WaitOptions>
+  ): Promise<ComposeContainer[]>;
+  async function waitForHealthy(
+    services: string | readonly string[],
+    waitOptions?: Partial<WaitOptions>
+  ): Promise<ComposeContainer | ComposeContainer[]>;
+  async function waitForHealthy(
+    services: string | readonly string[],
+    waitOptions: Partial<WaitOptions> = {}
+  ): Promise<ComposeContainer | ComposeContainer[]> {
+    if (typeof services === "string") {
+      return waitForSingleHealthy(services, waitOptions, summarizeContainer);
+    }
+
+    const signal = waitOptions.signal ?? options.signal;
+    signal?.throwIfAborted();
+    if (services.length === 0) {
+      return [];
+    }
+
+    const uniqueServices = [...new Set(services)];
+    if (uniqueServices.length === 1) {
+      const only = uniqueServices[0]!;
+      const container = await waitForSingleHealthy(only, waitOptions, (current) => ({
+        [only]: summarizeContainer(current),
+      }));
+      return services.map(() => container);
+    }
+
+    const states = await withClientProfiler(() =>
+      waitFor(
+        async () => {
+          const containers = await psRaw({ services: uniqueServices, all: true });
+          const byService = new Map<string, ComposeContainer | null>();
+          for (const service of uniqueServices) {
+            byService.set(service, null);
+          }
+          for (const container of containers) {
+            if (byService.has(container.service) && byService.get(container.service) === null) {
+              byService.set(container.service, container);
+            }
+          }
+          return byService;
+        },
+        (currentStates) => {
+          const failures: string[] = [];
+          let allHealthy = true;
+          for (const service of uniqueServices) {
+            const current = currentStates.get(service) ?? null;
+            const failure = terminalHealthError(service, current);
+            if (failure) {
+              failures.push(failure);
+            } else if (!isContainerHealthy(current)) {
+              allHealthy = false;
+            }
+          }
+          if (failures.length > 0) {
+            throw new Error(failures.join("; "));
+          }
+          return allHealthy;
+        },
+        {
+          timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_WAIT_BACKOFF,
+          signal,
+          describe: `services ${uniqueServices.map((service) => `"${service}"`).join(", ")} to become healthy`,
+          summarize: (currentStates) => {
+            const notHealthy: Record<string, ComposeContainerSummary | null> = {};
+            for (const service of uniqueServices) {
+              const current = currentStates.get(service) ?? null;
+              if (!isContainerHealthy(current)) {
+                notHealthy[service] = summarizeContainer(current);
+              }
+            }
+            return notHealthy;
+          },
+        }
+      )
+    );
+
+    return services.map((service) => states.get(service)!);
+  }
 
   const waitForStopped: ComposeClient["waitForStopped"] = async (service, waitOptions = {}) =>
     withClientProfiler(() =>
@@ -623,7 +732,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
         (current) => current === null || (current.state !== "running" && current.state !== "restarting"),
         {
           timeoutMs: waitOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
-          intervalMs: waitOptions.intervalMs ?? 250,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_STOP_WAIT_BACKOFF,
           signal: waitOptions.signal ?? options.signal,
           describe: `service "${service}" to stop`,
           summarize: summarizeContainer,
@@ -638,7 +747,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
         (current) => current !== null && current.state === "exited",
         {
           timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-          intervalMs: waitOptions.intervalMs ?? 500,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_WAIT_BACKOFF,
           signal: waitOptions.signal ?? options.signal,
           describe: `service "${service}" to exit`,
           summarize: summarizeContainer,
@@ -693,7 +802,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
         (text) => required.every((pattern) => matchesPattern(text, pattern)),
         {
           timeoutMs: waitOptions.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
-          intervalMs: waitOptions.intervalMs ?? 500,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_WAIT_BACKOFF,
           signal: waitOptions.signal ?? options.signal,
           describe: `logs of "${service}" matching ${required.map(String).join(", ")}`,
           summarize: (text) => ({ tail: text.slice(-400) }),
@@ -727,7 +836,7 @@ export const createComposeClient = (target: ComposeTarget, options: ComposeClien
         (result) => result.ok,
         {
           timeoutMs: waitOptions.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-          intervalMs: waitOptions.intervalMs ?? 500,
+          intervalMs: waitOptions.intervalMs ?? DEFAULT_WAIT_BACKOFF,
           signal: waitOptions.signal ?? options.signal,
           describe: `HTTP ready at ${endpoint}`,
           summarize: (result) => result,

@@ -96,8 +96,8 @@ const runStage = async (stage: StageSpec, context: StageContext, forceRecreate: 
     });
   }
   const waitTargets = stage.waitFor ?? stage.services ?? [];
-  for (const service of waitTargets) {
-    await compose.waitForHealthy(service, { timeoutMs: WAIT_TIMEOUT_MS });
+  if (waitTargets.length > 0) {
+    await compose.waitForHealthy(waitTargets, { timeoutMs: WAIT_TIMEOUT_MS });
   }
   await stage.run?.(context);
 };
@@ -214,8 +214,9 @@ export const prepareEnvironment = async (
       if (missingServices.length > 0) {
         log(`stage ${stage.name}: restarting stopped services (${missingServices.join(", ")})`);
         await compose.up({ services: missingServices, profiles: stage.profiles });
-        for (const service of stage.waitFor ?? missingServices) {
-          await compose.waitForHealthy(service, { timeoutMs: WAIT_TIMEOUT_MS });
+        const waitTargets = stage.waitFor ?? missingServices;
+        if (waitTargets.length > 0) {
+          await compose.waitForHealthy(waitTargets, { timeoutMs: WAIT_TIMEOUT_MS });
         }
         for (const service of missingServices) runningServices.add(service);
       } else {

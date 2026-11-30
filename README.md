@@ -239,6 +239,30 @@ Everything `test` from `"vitecompose"` adds to the test context:
 - **Waits:** `waitForRunning`, `waitForHealthy`, `waitForStopped`, `waitForExit`, `waitForLogs`, `waitForHttp`
 - **Outages:** `stopTemporarily(service, { kill? })`, `pauseTemporarily(service)`
 
+`waitForHealthy` accepts either a single service name (returning its `ComposeContainer`) or a list of service names (returning `ComposeContainer[]` in the same order):
+
+```ts
+const db = await compose.waitForHealthy("postgres");
+const [api, worker] = await compose.waitForHealthy(["api", "worker"]);
+```
+
+When given a list, all services are checked together in a single state lookup per poll tick (using the local Docker Engine socket when available, or one `docker compose ps` call as fallback), and a timeout error reports only the services that were not healthy along with their last state. Staged environments use this automatically so a stage's services are waited on in parallel.
+
+All `compose.waitFor*` methods (and `waitFor` from `"vitecompose/core"`) accept `intervalMs` as either a fixed delay in milliseconds or an adaptive backoff `{ initial, max, factor? }` (`factor` defaults to `2`):
+
+```ts
+// Fast start, backing off up to 500ms (the default for compose.waitFor*)
+await compose.waitForHttp("api", 8080, {
+  timeoutMs: 30_000,
+  intervalMs: { initial: 100, max: 500, factor: 2 },
+});
+
+// Fixed 250ms polling interval
+await compose.waitForLogs("worker", "ready", { intervalMs: 250 });
+```
+
+By default `compose.waitFor*` uses `{ initial: 100, max: 500 }` (`{ initial: 50, max: 250 }` for `waitForStopped`), and `waitFor` shortens its final sleep so it runs one last check at the deadline before throwing `WaitTimeoutError`.
+
 ### Matchers
 
 Registered automatically when you import `test` from `"vitecompose"`. They take the container returned by `compose.inspect(service)`:
